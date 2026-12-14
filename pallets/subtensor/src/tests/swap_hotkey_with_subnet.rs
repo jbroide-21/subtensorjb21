@@ -1,5 +1,6 @@
 #![allow(unused, clippy::indexing_slicing, clippy::panic, clippy::unwrap_used)]
 
+use crate::migrations::migrate_alpha_v2::retired::{Alpha, TotalHotkeyShares};
 use approx::assert_abs_diff_eq;
 use codec::Encode;
 use frame_support::weights::Weight;
@@ -350,7 +351,39 @@ fn test_swap_weight_commits() {
         ));
         assert_eq!(
             WeightCommits::<Test>::get(NetUidStorageIndex::from(netuid), new_hotkey),
-            Some(weight_commits)
+            None
+        );
+    });
+}
+
+#[test]
+fn test_swap_weight_commits_preserves_destination_queue() {
+    new_test_ext(1).execute_with(|| {
+        let old_hotkey = U256::from(1);
+        let new_hotkey = U256::from(2);
+        let coldkey = U256::from(3);
+        let netuid = add_dynamic_network(&old_hotkey, &coldkey);
+        let index = NetUidStorageIndex::from(netuid);
+        let old_commits = VecDeque::from([(H256::from_low_u64_be(100), 0, 1, 0)]);
+        let new_commits = VecDeque::from([(H256::from_low_u64_be(200), 0, 1, 0)]);
+        // A destination can retain commits from a previous registration on this subnet.
+        WeightCommits::<Test>::insert(index, old_hotkey, old_commits);
+        WeightCommits::<Test>::insert(index, new_hotkey, new_commits.clone());
+        add_balance_to_coldkey_account(&coldkey, 1_000_000_000_000_u64.into());
+        System::set_block_number(System::block_number() + HotkeySwapOnSubnetInterval::get());
+
+        assert_ok!(SubtensorModule::swap_hotkey_v2(
+            RuntimeOrigin::signed(coldkey),
+            old_hotkey,
+            new_hotkey,
+            Some(netuid),
+            false,
+        ));
+
+        assert!(!WeightCommits::<Test>::contains_key(index, old_hotkey));
+        assert_eq!(
+            WeightCommits::<Test>::get(index, new_hotkey),
+            Some(new_commits)
         );
     });
 }
@@ -404,7 +437,12 @@ fn test_swap_staking_hotkeys() {
         add_balance_to_coldkey_account(&coldkey, 1_000_000_000_000_u64.into());
 
         StakingHotkeys::<Test>::insert(coldkey, vec![old_hotkey]);
-        Alpha::<Test>::insert((old_hotkey, coldkey, netuid), U64F64::from_num(100));
+        SubtensorModule::increase_stake_for_hotkey_and_coldkey_on_subnet(
+            &old_hotkey,
+            &coldkey,
+            netuid,
+            100.into(),
+        );
 
         System::set_block_number(System::block_number() + HotkeySwapOnSubnetInterval::get());
         assert_ok!(SubtensorModule::do_swap_hotkey(
@@ -416,7 +454,7 @@ fn test_swap_staking_hotkeys() {
         ));
 
         let staking_hotkeys = StakingHotkeys::<Test>::get(coldkey);
-        assert!(staking_hotkeys.contains(&old_hotkey));
+        assert!(!staking_hotkeys.contains(&old_hotkey));
         assert!(staking_hotkeys.contains(&new_hotkey));
     });
 }
@@ -579,11 +617,11 @@ fn test_swap_staking_hotkeys_multiple_coldkeys() {
 
         // Check if new_hotkey replaced old_hotkey in StakingHotkeys
         assert!(StakingHotkeys::<Test>::get(coldkey1).contains(&new_hotkey));
-        assert!(StakingHotkeys::<Test>::get(coldkey1).contains(&old_hotkey));
+        assert!(!StakingHotkeys::<Test>::get(coldkey1).contains(&old_hotkey));
 
         // Check if new_hotkey replaced old_hotkey for coldkey2 as well
         assert!(StakingHotkeys::<Test>::get(coldkey2).contains(&new_hotkey));
-        assert!(StakingHotkeys::<Test>::get(coldkey2).contains(&old_hotkey));
+        assert!(!StakingHotkeys::<Test>::get(coldkey2).contains(&old_hotkey));
         assert!(StakingHotkeys::<Test>::get(coldkey2).contains(&staker5));
         // Other hotkeys should remain
     });
@@ -792,7 +830,7 @@ fn test_do_swap_hotkey_err_not_owner() {
         add_balance_to_coldkey_account(&not_owner_coldkey, swap_cost);
 
         // Attempt the swap with a non-owner coldkey
-        assert_err!(
+        frame_support::assert_err_ignore_postinfo!(
             SubtensorModule::do_swap_hotkey(
                 RuntimeOrigin::signed(not_owner_coldkey),
                 &old_hotkey,
@@ -820,7 +858,7 @@ fn test_swap_owner_old_hotkey_not_exist() {
         assert!(!Owner::<Test>::contains_key(old_hotkey));
 
         // Perform the swap
-        assert_err!(
+        frame_support::assert_err_ignore_postinfo!(
             SubtensorModule::do_swap_hotkey(
                 RuntimeOrigin::signed(coldkey),
                 &old_hotkey,
@@ -855,7 +893,7 @@ fn test_swap_owner_new_hotkey_owned_by_another_coldkey() {
 
         // Perform the swap
         System::set_block_number(System::block_number() + HotkeySwapOnSubnetInterval::get());
-        assert_err!(
+        frame_support::assert_err_ignore_postinfo!(
             SubtensorModule::do_swap_hotkey(
                 RuntimeOrigin::signed(coldkey),
                 &old_hotkey,
@@ -891,7 +929,7 @@ fn test_swap_owner_new_hotkey_already_exists() {
 
         // Perform the swap
         System::set_block_number(System::block_number() + HotkeySwapOnSubnetInterval::get());
-        assert_err!(
+        frame_support::assert_err_ignore_postinfo!(
             SubtensorModule::do_swap_hotkey(
                 RuntimeOrigin::signed(coldkey),
                 &old_hotkey,
@@ -932,6 +970,7 @@ fn test_swap_stake_success() {
         );
         TotalHotkeyShares::<Test>::insert(old_hotkey, netuid, U64F64::from_num(shares));
         Alpha::<Test>::insert((old_hotkey, coldkey, netuid), U64F64::from_num(amount));
+        crate::migrations::migrate_alpha_v2::convert_for_test::<Test>();
         AlphaDividendsPerSubnet::<Test>::insert(netuid, old_hotkey, AlphaBalance::from(amount));
 
         // Perform the swap
@@ -1113,7 +1152,7 @@ fn test_swap_hotkey_error_cases() {
 
         // Test new hotkey same as old
         System::set_block_number(System::block_number() + HotkeySwapOnSubnetInterval::get());
-        assert_noop!(
+        crate::assert_noop_ignore_postinfo!(
             SubtensorModule::do_swap_hotkey(
                 RuntimeOrigin::signed(coldkey),
                 &old_hotkey,
@@ -1127,7 +1166,7 @@ fn test_swap_hotkey_error_cases() {
         // Test new hotkey already registered
         IsNetworkMember::<Test>::insert(new_hotkey, netuid, true);
         System::set_block_number(System::block_number() + HotkeySwapOnSubnetInterval::get());
-        assert_noop!(
+        crate::assert_noop_ignore_postinfo!(
             SubtensorModule::do_swap_hotkey(
                 RuntimeOrigin::signed(coldkey),
                 &old_hotkey,
@@ -1140,7 +1179,7 @@ fn test_swap_hotkey_error_cases() {
         IsNetworkMember::<Test>::remove(new_hotkey, netuid);
 
         // Test non-associated coldkey
-        assert_noop!(
+        crate::assert_noop_ignore_postinfo!(
             SubtensorModule::do_swap_hotkey(
                 RuntimeOrigin::signed(wrong_coldkey),
                 &old_hotkey,
@@ -2247,6 +2286,7 @@ fn test_revert_hotkey_swap_dividends() {
         TotalHotkeyAlphaLastEpoch::<Test>::insert(hk1, netuid, AlphaBalance::from(amount * 2));
         TotalHotkeyShares::<Test>::insert(hk1, netuid, U64F64::from_num(shares));
         Alpha::<Test>::insert((hk1, coldkey, netuid), U64F64::from_num(amount));
+        crate::migrations::migrate_alpha_v2::convert_for_test::<Test>();
         AlphaDividendsPerSubnet::<Test>::insert(netuid, hk1, AlphaBalance::from(amount));
 
         System::set_block_number(System::block_number() + HotkeySwapOnSubnetInterval::get());
@@ -2447,8 +2487,11 @@ fn test_revert_claim_root_with_swap_hotkey() {
         );
 
         // Route the validator's beta basket back into this subnet so dividends accrue.
-        SubnetTAO::<Test>::insert(netuid, TaoBalance::from(1_000_000_000_000u64));
+        let pool_tao = TaoBalance::from(1_000_000_000_000u64);
+        SubnetTAO::<Test>::insert(netuid, pool_tao);
         SubnetAlphaIn::<Test>::insert(netuid, AlphaBalance::from(1_000_000_000_000u64));
+        SubnetCumulativeTaoEmission::<Test>::insert(netuid, pool_tao);
+        SubnetFastMovingPrice::<Test>::insert(netuid, U64F64::from_num(1));
         Uids::<Test>::insert(NetUid::ROOT, hk1, 0u16);
         Weights::<Test>::insert(
             NetUidStorageIndex::ROOT,
@@ -2465,7 +2508,11 @@ fn test_revert_claim_root_with_swap_hotkey() {
             AlphaBalance::ZERO,
         );
 
-        assert_ok!(SubtensorModule::claim_root_with_hotkey(RuntimeOrigin::signed(coldkey), hk1));
+        crate::tests::claim_root::flush_baskets();
+        assert_ok!(SubtensorModule::claim_root_with_hotkey(
+            RuntimeOrigin::signed(coldkey),
+            hk1
+        ));
 
         let hk1_claimed = BasketClaimed::<Test>::get(hk1, coldkey);
         let hk1_rate = BasketRate::<Test>::get(hk1);
@@ -2650,21 +2697,25 @@ fn test_swap_hotkey_with_existing_stake() {
             ),
             0.into()
         );
-        assert_eq!(
+        // Each quote is a floor; the merged position is floored once, so it may differ
+        // from the sum of the two quotes by one rao.
+        assert_abs_diff_eq!(
             SubtensorModule::get_stake_for_hotkey_and_coldkey_on_subnet(
                 &new_hotkey,
                 &staker1,
                 netuid
             ),
-            hk2_stake_1 + hk1_stake_1
+            hk2_stake_1 + hk1_stake_1,
+            epsilon = 1.into()
         );
-        assert_eq!(
+        assert_abs_diff_eq!(
             SubtensorModule::get_stake_for_hotkey_and_coldkey_on_subnet(
                 &new_hotkey,
                 &staker2,
                 netuid
             ),
-            hk2_stake_2 + hk1_stake_2
+            hk2_stake_2 + hk1_stake_2,
+            epsilon = 1.into()
         );
 
         // Check total stake transfer
@@ -2876,23 +2927,27 @@ fn test_revert_hotkey_swap_with_revert_stake_the_same() {
         // Let's check individual stakes; they changed because of emissions
         let old_hotkey_stake_after_revert_ck =
             SubtensorModule::get_stake_for_hotkey_and_coldkey_on_subnet(&hk1, &coldkey, netuid_1);
-        assert_eq!(
+        // Dust canonicalization can redistribute less than one rao while moving a position.
+        assert_abs_diff_eq!(
             old_hotkey_stake_after_revert_ck,
-            new_hotkey_stake_before_revert_ck
+            new_hotkey_stake_before_revert_ck,
+            epsilon = 1.into()
         );
 
         let old_hotkey_stake_after_revert_ck_2 =
             SubtensorModule::get_stake_for_hotkey_and_coldkey_on_subnet(&hk1, &coldkey_2, netuid_1);
-        assert_eq!(
+        assert_abs_diff_eq!(
             old_hotkey_stake_after_revert_ck_2,
-            new_hotkey_stake_before_revert_ck_2
+            new_hotkey_stake_before_revert_ck_2,
+            epsilon = 1.into()
         );
 
         let old_hotkey_stake_after_revert_ck_3 =
             SubtensorModule::get_stake_for_hotkey_and_coldkey_on_subnet(&hk1, &coldkey_3, netuid_1);
-        assert_eq!(
+        assert_abs_diff_eq!(
             old_hotkey_stake_after_revert_ck_3,
-            new_hotkey_stake_before_revert_ck_3
+            new_hotkey_stake_before_revert_ck_3,
+            epsilon = 1.into()
         );
     });
 }
@@ -2934,8 +2989,11 @@ fn test_swap_hotkey_root_claims_unchanged_if_not_root() {
         assert_eq!(validator_stake, initial_total_hotkey_alpha.into());
 
         // Route the validator's beta basket back into this subnet so dividends accrue.
-        SubnetTAO::<Test>::insert(netuid, TaoBalance::from(1_000_000_000_000u64));
+        let pool_tao = TaoBalance::from(1_000_000_000_000u64);
+        SubnetTAO::<Test>::insert(netuid, pool_tao);
         SubnetAlphaIn::<Test>::insert(netuid, AlphaBalance::from(1_000_000_000_000u64));
+        SubnetCumulativeTaoEmission::<Test>::insert(netuid, pool_tao);
+        SubnetFastMovingPrice::<Test>::insert(netuid, U64F64::from_num(1));
         Uids::<Test>::insert(NetUid::ROOT, neuron_hotkey, 0u16);
         Weights::<Test>::insert(
             NetUidStorageIndex::ROOT,
@@ -2953,6 +3011,7 @@ fn test_swap_hotkey_root_claims_unchanged_if_not_root() {
             AlphaBalance::ZERO,
         );
 
+        crate::tests::claim_root::flush_baskets();
         assert_ok!(SubtensorModule::claim_root_with_hotkey(
             RuntimeOrigin::signed(staker_coldkey),
             neuron_hotkey
@@ -3018,8 +3077,11 @@ fn test_swap_hotkey_root_claims_changed_if_root() {
         );
 
         // Route the validator's beta basket back into this subnet so dividends accrue.
-        SubnetTAO::<Test>::insert(netuid_1, TaoBalance::from(1_000_000_000_000u64));
+        let pool_tao = TaoBalance::from(1_000_000_000_000u64);
+        SubnetTAO::<Test>::insert(netuid_1, pool_tao);
         SubnetAlphaIn::<Test>::insert(netuid_1, AlphaBalance::from(1_000_000_000_000u64));
+        SubnetCumulativeTaoEmission::<Test>::insert(netuid_1, pool_tao);
+        SubnetFastMovingPrice::<Test>::insert(netuid_1, U64F64::from_num(1));
         Uids::<Test>::insert(NetUid::ROOT, neuron_hotkey, 0u16);
         Weights::<Test>::insert(
             NetUidStorageIndex::ROOT,
@@ -3037,6 +3099,7 @@ fn test_swap_hotkey_root_claims_changed_if_root() {
             AlphaBalance::ZERO,
         );
 
+        crate::tests::claim_root::flush_baskets();
         assert_ok!(SubtensorModule::claim_root_with_hotkey(
             RuntimeOrigin::signed(staker_coldkey),
             neuron_hotkey
@@ -3104,8 +3167,11 @@ fn test_swap_hotkey_root_claims_changed_if_all_subnets() {
         );
 
         // Route the validator's beta basket back into this subnet so dividends accrue.
-        SubnetTAO::<Test>::insert(netuid_1, TaoBalance::from(1_000_000_000_000u64));
+        let pool_tao = TaoBalance::from(1_000_000_000_000u64);
+        SubnetTAO::<Test>::insert(netuid_1, pool_tao);
         SubnetAlphaIn::<Test>::insert(netuid_1, AlphaBalance::from(1_000_000_000_000u64));
+        SubnetCumulativeTaoEmission::<Test>::insert(netuid_1, pool_tao);
+        SubnetFastMovingPrice::<Test>::insert(netuid_1, U64F64::from_num(1));
         Uids::<Test>::insert(NetUid::ROOT, neuron_hotkey, 0u16);
         Weights::<Test>::insert(
             NetUidStorageIndex::ROOT,
@@ -3123,6 +3189,7 @@ fn test_swap_hotkey_root_claims_changed_if_all_subnets() {
             AlphaBalance::ZERO,
         );
 
+        crate::tests::claim_root::flush_baskets();
         assert_ok!(SubtensorModule::claim_root_with_hotkey(
             RuntimeOrigin::signed(staker_coldkey),
             neuron_hotkey

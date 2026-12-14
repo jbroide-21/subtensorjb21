@@ -7,13 +7,15 @@ import stat
 from pathlib import Path
 
 import pytest
+from eth_abi import decode as abi_decode
 from eth_account import Account
 from eth_account.messages import encode_defunct
 from eth_utils import keccak
 
 from bittensor.balance import Balance
 from bittensor.evm import addresses, precompiles, rpc, transactions
-from bittensor.evm.keys import write_keystore_file
+from bittensor.evm.keys import create_evm_key, keyfile_path, write_keystore_file
+from bittensor.sp_core import Keypair
 from tests.harness.samples import ALICE, ALICE_HOT, BOB_HOT
 
 # Vectors for Frontier HashedAddressMapping<BlakeTwo256>: ss58(blake2_256(b"evm:" ++ h160)).
@@ -73,6 +75,29 @@ class TestAssociationProof:
         )
         assert recovered == account.address
 
+    def test_fixed_ms_proof_binds_the_full_native_identity_to_a_separate_evm_key(self):
+        hotkey = Keypair.create_from_seed(bytes([72]) * 32, crypto_type=8)
+        native_identity = bytes(hotkey.public_key)
+        assert len(native_identity) == 32
+        evm = Account.from_key(bytes([73]) * 32)
+        signature, block_number = transactions.association_proof(evm, hotkey.ss58_address, 7200)
+        block_hash = keccak(block_number.to_bytes(8, "little"))
+        assert (
+            Account.recover_message(
+                encode_defunct(primitive=native_identity + block_hash), signature=signature
+            )
+            == evm.address
+        )
+        # Sharing only the truncated H160 must not authenticate another native
+        # identity. Association proofs cover the remaining twelve bytes too.
+        other_identity = native_identity[:-1] + bytes([native_identity[-1] ^ 1])
+        assert (
+            Account.recover_message(
+                encode_defunct(primitive=other_identity + block_hash), signature=signature
+            )
+            != evm.address
+        )
+
 
 class TestPrecompileEncoding:
     def test_coerce_argument_accepts_ss58_for_bytes32(self):
@@ -85,6 +110,101 @@ class TestPrecompileEncoding:
         fn_abi = precompiles.get_precompile("balance-transfer").function("transfer")
         data = precompiles.encode_call(fn_abi, [addresses.ss58_to_pubkey(ALICE)])
         assert data.startswith("0x")
+
+    def test_total_coldkey_stake_on_subnet_encode(self):
+        fn_abi = precompiles.get_precompile("staking-v2").function("getTotalColdkeyStakeOnSubnet")
+        data = precompiles.encode_call(fn_abi, [BOB_HOT, 1])
+        assert data.startswith("0x")
+
+    @pytest.mark.parametrize(
+        "function_name",
+        ["approve", "increaseAllowance", "decreaseAllowance", "transferStakeFrom"],
+    )
+    def test_staking_v2_state_changers_are_nonpayable(self, function_name: str):
+        fn_abi = precompiles.get_precompile("staking-v2").function(function_name)
+        assert fn_abi["stateMutability"] == "nonpayable"
+
+    def test_new_bounded_array_calls_encode(self):
+        claim_root = precompiles.get_precompile("staking-v2").function("claimRoot")
+        assert precompiles.encode_call(claim_root, ["[1, 2]"]).startswith("0x")
+
+        batch_commit = precompiles.get_precompile("neuron").function("batchCommitWeights")
+        assert precompiles.encode_call(
+            batch_commit,
+            ["[1, 2]", ["0x" + "11" * 32, "0x" + "22" * 32]],
+        ).startswith("0x")
+
+    def test_liquid_alpha_consensus_mode_calls_encode(self):
+        subnet = precompiles.get_precompile("subnet")
+        getter = subnet.function("getLiquidAlphaConsensusMode")
+        setter = subnet.function("setLiquidAlphaConsensusMode")
+
+        assert precompiles.encode_call(getter, [1]).startswith("0x")
+        assert precompiles.encode_call(setter, [1, 2]).startswith("0x")
+        assert getter["outputs"] == [{"internalType": "uint8", "name": "", "type": "uint8"}]
+        assert setter["stateMutability"] == "payable"
+
+    def test_gamma_precompile_is_registered_at_its_index(self):
+        gamma = precompiles.get_precompile("gamma")
+        assert gamma.address == "0x0000000000000000000000000000000000000814"
+        assert all(fn["stateMutability"] != "payable" for fn in gamma.functions())
+
+    def test_gamma_params_name_gamma_abi_inputs(self):
+        gamma = precompiles.get_precompile("gamma")
+        for function_name, names in precompiles._GAMMA_PARAMS.items():
+            assert names <= {param["name"] for param in gamma.function(function_name)["inputs"]}
+
+    @pytest.mark.parametrize(
+        "function_name,args,expected",
+        [
+            (
+                "mintGamma",
+                [BOB_HOT, 1, 1_000_000_000, 100_000_000, True, 2_500_000_000],
+                {
+                    "amount": "1,000,000,000 rao (= 1.000000000 TAO/alpha)",
+                    "minAmountOut": "100,000,000 (= 0.100000000 gamma)",
+                    "dailySpendCap": "2,500,000,000 (= 2.500000000 gamma)",
+                },
+            ),
+            (
+                "withdrawGamma",
+                [BOB_HOT, 1, 2**64 - 1],
+                {"amount": "18,446,744,073,709,551,615 (= 18,446,744,073.709551615 gamma)"},
+            ),
+        ],
+    )
+    def test_gamma_previews_show_gamma_amounts_in_gamma_and_tao_in_tao(
+        self, function_name: str, args: list, expected: dict[str, str]
+    ):
+        fn_abi = precompiles.get_precompile("gamma").function(function_name)
+        described = precompiles.describe_arguments(fn_abi, args)
+        for name, shown in expected.items():
+            assert described[name] == shown
+
+    def test_bool_arguments_refuse_unknown_spellings(self):
+        cap = precompiles.get_precompile("gamma").function("setGammaDepositDailySpendCap")
+        types = [param["type"] for param in cap["inputs"]]
+        for spelling, flag in (("false", False), ("true", True)):
+            data = precompiles.encode_call(cap, [BOB_HOT, 1, spelling, 0])
+            assert abi_decode(types, bytes.fromhex(data[10:]))[2] is flag
+        with pytest.raises(ValueError, match="ture"):
+            precompiles.encode_call(cap, [BOB_HOT, 1, "ture", 1_000_000_000])
+
+    def test_integer_coercion_checks_bounds_and_nine_decimals_handles_negatives(self):
+        assert precompiles.coerce_argument("uint64", "0") == 0
+        assert precompiles.coerce_argument("uint8", "255") == 255
+        assert precompiles.coerce_argument("int8", "-128") == -128
+        assert precompiles.coerce_argument("int8", "127") == 127
+        for abi_type, bad in (
+            ("uint64", "-1"),
+            ("uint8", "256"),
+            ("int8", "-129"),
+            ("int8", "128"),
+        ):
+            with pytest.raises(ValueError, match=abi_type):
+                precompiles.coerce_argument(abi_type, bad)
+        assert precompiles._nine_decimals(-1) == "-0.000000001"
+        assert precompiles._nine_decimals(-1_000_000_001) == "-1.000000001"
 
 
 # The vendored ABIs in bittensor/evm/abi must stay in sync with the canonical
@@ -129,3 +249,19 @@ class TestKeystorePermissions:
         write_keystore_file(path, {"address": "0x" + "11" * 20, "crypto": {}})
         mode = path.stat().st_mode & 0o777
         assert mode == stat.S_IRUSR | stat.S_IWUSR
+
+    def test_overwriting_a_readable_keystore_makes_it_owner_only(self, tmp_path):
+        create_evm_key("k", "w", str(tmp_path), password="pw")
+        path = keyfile_path("k", "w", str(tmp_path))
+        path.chmod(0o644)
+        info = create_evm_key("k", "w", str(tmp_path), password="pw", overwrite=True)
+        assert path.stat().st_mode & 0o777 == stat.S_IRUSR | stat.S_IWUSR
+        assert json.loads(path.read_text())["address"].lower() == info.address[2:].lower()
+        assert [p.name for p in path.parent.iterdir()] == ["k"]
+
+    @pytest.mark.parametrize(
+        ("name", "wallet_name"), [("../../coldkey", "w"), ("..", "w"), ("k", "..")]
+    )
+    def test_key_names_cannot_leave_the_wallet_dir(self, tmp_path, name, wallet_name):
+        with pytest.raises(ValueError, match="without path separators"):
+            keyfile_path(name, wallet_name, str(tmp_path))

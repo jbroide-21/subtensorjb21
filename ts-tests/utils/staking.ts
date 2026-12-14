@@ -131,19 +131,6 @@ export async function getStake(
     return result;
 }
 
-/**
- * Get raw stake shares (Alpha) in U64F64 format.
- * Use this when you need the raw value for extrinsics like transfer_stake.
- */
-export async function getStakeRaw(
-    api: TypedApi<typeof subtensor>,
-    hotkey: string,
-    coldkey: string,
-    netuid: number
-): Promise<bigint> {
-    return await api.query.SubtensorModule.Alpha.getValue(hotkey, coldkey, netuid);
-}
-
 export async function transferStake(
     api: TypedApi<typeof subtensor>,
     originColdkey: KeyringPair,
@@ -180,6 +167,29 @@ export async function moveStake(
         alpha_amount: amount,
     });
     await waitForTransactionWithRetry(api, tx, coldkey, "move_stake");
+}
+
+export async function moveStakeLimit(
+    api: TypedApi<typeof subtensor>,
+    coldkey: KeyringPair,
+    originHotkey: string,
+    destinationHotkey: string,
+    originNetuid: number,
+    destinationNetuid: number,
+    amount: bigint,
+    limitPrice: bigint,
+    allowPartial: boolean
+): Promise<void> {
+    const tx = api.tx.SubtensorModule.move_stake_limit({
+        origin_hotkey: originHotkey,
+        destination_hotkey: destinationHotkey,
+        origin_netuid: originNetuid,
+        destination_netuid: destinationNetuid,
+        alpha_amount: amount,
+        limit_price: limitPrice,
+        allow_partial: allowPartial,
+    });
+    await waitForTransactionWithRetry(api, tx, coldkey, "move_stake_limit");
 }
 
 export async function swapStake(
@@ -221,8 +231,9 @@ export async function swapStakeLimit(
 }
 
 export async function claimRoot(api: TypedApi<typeof subtensor>, coldkey: KeyringPair): Promise<void> {
-    // Fund-level redemption: no per-subnet selection.
-    const tx = api.tx.SubtensorModule.claim_root();
+    // Fund-level redemption: the subnets argument is ignored on-chain (kept for
+    // call-data compatibility) but the codec still requires it.
+    const tx = api.tx.SubtensorModule.claim_root({ subnets: [] });
     await waitForTransactionWithRetry(api, tx, coldkey, "claim_root");
 }
 
@@ -292,39 +303,6 @@ export async function getRootClaimed(
     coldkey: string
 ): Promise<bigint> {
     return await api.query.SubtensorModule.RootClaimed.getValue(netuid, hotkey, coldkey);
-}
-
-/// Sets a root validator's beta-basket weight vector (the distribution its root dividends are
-/// deployed into). Signed by the validator hotkey; requires a root UID.
-/// Pads with other live netuids at weight 1 when needed to satisfy MIN_ROOT_BASKET_WEIGHTS (8),
-/// softened to the number of available destinations.
-export async function setRootWeights(
-    api: TypedApi<typeof subtensor>,
-    hotkey: KeyringPair,
-    dests: number[],
-    weights: number[]
-): Promise<void> {
-    const MIN_ROOT_BASKET_WEIGHTS = 8;
-    const paddedDests = [...dests];
-    const paddedWeights = [...weights];
-    const totalNetworks = Number(await api.query.SubtensorModule.TotalNetworks.getValue());
-    const required = Math.min(MIN_ROOT_BASKET_WEIGHTS, totalNetworks);
-    for (let netuid = 0; paddedDests.length < required && netuid < 4096; netuid++) {
-        if (paddedDests.includes(netuid)) {
-            continue;
-        }
-        const exists = await api.query.SubtensorModule.NetworksAdded.getValue(netuid);
-        if (!exists) {
-            continue;
-        }
-        paddedDests.push(netuid);
-        paddedWeights.push(1);
-    }
-    const tx = api.tx.SubtensorModule.set_root_weights({
-        dests: paddedDests,
-        weights: paddedWeights,
-    });
-    await waitForTransactionWithRetry(api, tx, hotkey, "set_root_weights");
 }
 
 /// A validator's unified fund-shares-per-root-stake accumulator (I96F32 raw bits).

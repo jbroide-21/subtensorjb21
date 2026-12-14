@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from itertools import accumulate
+from math import isfinite
 from typing import Any, Mapping, Optional, Sequence
 
 # Module import + attribute access (not `from bittensor_core import ...`):
@@ -26,10 +27,12 @@ from .._generated import calls
 from .._generated.storage import SubtensorModule as st
 from ..result import BittensorError, ChainError, ErrorCode
 from ..settings import GLOBAL_MAX_SUBNET_COUNT, U16_MAX
+from ..sp_core import ss58_decode
 from .base import BuiltCall, Intent
 from .registry import register
 
 DEFAULT_COMMIT_REVEAL_VERSION = 4
+TOTAL_NULL_WEIGHT_BUDGET = 2_500
 
 NETUID_HELP = "Subnet whose miners the weights score."
 UIDS_HELP = (
@@ -48,6 +51,66 @@ VERSION_KEY_HELP = (
     "Weights version key checked against the subnet's required version. Leave 0 "
     "unless the subnet owner requires a specific value."
 )
+FOR_HOTKEY_HELP = (
+    "Validator hotkey to act for. Requires the hotkey to have authorized the signing "
+    "hotkey as its weight delegate on this netuid and mechanism; normal transaction fees "
+    "are paid by the delegate."
+)
+
+
+def _for_call(name: str, netuid: int, mechid: int, hotkey: Optional[str], **params):
+    """Use the exact delegate dispatch when requested, otherwise the hotkey call."""
+    if hotkey is None:
+        return getattr(calls.SubtensorModule, name)(netuid=netuid, mecid=mechid, **params)
+    ss58_decode(hotkey)
+    return calls.Call(
+        "SubtensorModule",
+        f"{name}_for",
+        {"netuid": netuid, "mecid": mechid, "hotkey": hotkey, **params},
+    )
+
+
+def _reveal_call(netuid: int, mechid: int, for_hotkey: Optional[str], **params):
+    """Keep the legacy main-mechanism call unless a mechanism/delegate is requested."""
+    if for_hotkey is not None:
+        return _for_call("reveal_mechanism_weights", netuid, mechid, for_hotkey, **params)
+    if mechid == 0:
+        return calls.SubtensorModule.reveal_weights(netuid=netuid, **params)
+    return calls.SubtensorModule.reveal_mechanism_weights(netuid=netuid, mecid=mechid, **params)
+
+
+def _weight_keys(intent: Intent, wallet: Any, for_hotkey: Optional[str]) -> tuple[str, bytes]:
+    """The validator identity: never substitute the delegate for its hotkey."""
+    if for_hotkey is not None:
+        return for_hotkey, bytes(ss58_decode(for_hotkey))
+    return intent.hotkey_address(wallet), intent.hotkey_public_key(wallet)
+
+
+async def _ensure_delegate(substrate, netuid: int, mechid: int, hotkey: str) -> None:
+    """Reject an absent/revoked authorization before encrypting or signing."""
+    delegate = await substrate.runtime_call(
+        "SubnetRegistrationRuntimeApi", "get_mech_weight_delegate", [netuid, mechid, hotkey]
+    )
+    if delegate is None:
+        raise ChainError(
+            f"Hotkey {hotkey} has no weight delegate on netuid {netuid}, mechanism {mechid}. "
+            "Set one before submitting a delegated weight call.",
+            code=ErrorCode.NOT_AUTHORIZED,
+        )
+
+
+async def _delegate_warning(
+    substrate, netuid: int, mechid: int, hotkey: str, origin: str
+) -> list[str]:
+    delegate = await substrate.runtime_call(
+        "SubnetRegistrationRuntimeApi", "get_mech_weight_delegate", [netuid, mechid, hotkey]
+    )
+    if str(delegate) != str(origin):
+        return [
+            f"{origin} is not the current weight delegate for {hotkey} on netuid {netuid}, "
+            f"mechanism {mechid} (delegate: {delegate or 'none'}); the chain will reject the call"
+        ]
+    return []
 
 
 def normalize(uids: Sequence[int], weights: Sequence[float]) -> tuple[list[int], list[int]]:
@@ -60,10 +123,10 @@ def normalize(uids: Sequence[int], weights: Sequence[float]) -> tuple[list[int],
         raise BittensorError(
             f"uids and weights must be equal length: {len(uids)} vs {len(weights)}."
         )
-    if any(w < 0 for w in weights):
-        raise BittensorError("Weights must be non-negative.")
-    if any(u < 0 for u in uids):
-        raise BittensorError("UIDs must be non-negative.")
+    if any(not isfinite(w) or w < 0 for w in weights):
+        raise BittensorError("Weights must be finite and non-negative.")
+    if any(u < 0 or u > U16_MAX for u in uids):
+        raise BittensorError("UIDs must be in 0..65535.")
 
     top = max(weights) if weights else 0
     if top == 0:
@@ -148,6 +211,9 @@ class _Preflight:
     commit_reveal: bool
     min_allowed_weights: int
     max_weight_limit: int
+    # Null only: the most entries one weight row may hold on a mechanism,
+    # max(1, 2500 // mechanism_count). None on Yuma, which has no such cap.
+    max_row_len: Optional[int] = None
 
 
 async def _preflight(substrate, hotkey_ss58: str, netuid: int, mechid: int) -> _Preflight:
@@ -156,20 +222,34 @@ async def _preflight(substrate, hotkey_ss58: str, netuid: int, mechid: int) -> _
     Raises a :class:`ChainError` carrying the same :class:`ErrorCode` the on-chain
     failure would map to, so callers branch identically whether the problem was
     caught client-side or on-chain. Other chain-side checks (minimum stake,
-    validator permit, version key) are not preflighted here.
+    Yuma validator permit, version key) are not preflighted here. Null's sole
+    validator permit is checked before signing.
     """
     current_block = await substrate.block_number()
     block_hash = await substrate.block_hash(current_block)
     # LastUpdate (like the weights themselves) is keyed by the mechanism storage
     # index; for mechid 0 that index equals the netuid.
     storage_index = mechid * GLOBAL_MAX_SUBNET_COUNT + netuid
-    uid_raw, cr_raw, rate_raw, last_raw, min_raw, max_raw = await asyncio.gather(
+    (
+        uid_raw,
+        cr_raw,
+        rate_raw,
+        last_raw,
+        min_raw,
+        max_raw,
+        mode,
+        mechanism_count_raw,
+        subnet_n_raw,
+    ) = await asyncio.gather(
         substrate.query(*st.Uids, [netuid, hotkey_ss58], block_hash=block_hash),
         substrate.query(*st.CommitRevealWeightsEnabled, [netuid], block_hash=block_hash),
         substrate.query(*st.WeightsSetRateLimit, [netuid], block_hash=block_hash),
         substrate.query(*st.LastUpdate, [storage_index], block_hash=block_hash),
         substrate.query(*st.MinAllowedWeights, [netuid], block_hash=block_hash),
         substrate.query(*st.MaxWeightsLimit, [netuid], block_hash=block_hash),
+        substrate.query(*st.SubnetEpochConsensus, [netuid], block_hash=block_hash),
+        substrate.query(*st.MechanismCountCurrent, [netuid], block_hash=block_hash),
+        substrate.query(*st.SubnetworkN, [netuid], block_hash=block_hash),
     )
 
     if uid_raw is None:
@@ -178,6 +258,21 @@ async def _preflight(substrate, hotkey_ss58: str, netuid: int, mechid: int) -> _
             code=ErrorCode.NOT_REGISTERED,
         )
     uid = int(uid_raw)
+    min_allowed_weights = int(min_raw or 0)
+    max_row_len: Optional[int] = None
+    if mode == "Null" or mode == {"Null": None} or mode == 1:
+        permits = await substrate.query(*st.ValidatorPermit, [netuid], block_hash=block_hash)
+        if not isinstance(permits, (list, tuple)) or uid >= len(permits) or not permits[uid]:
+            raise ChainError(
+                f"Only the sole Null validator permit holder may set weights on netuid {netuid}.",
+                code=ErrorCode.NOT_AUTHORIZED,
+            )
+        # ValueQuery defaults to one mechanism; preserve the minimum-one cap for
+        # any inconsistent zero value rather than dividing by zero client-side.
+        mechanism_count = max(1, int(mechanism_count_raw or 1))
+        row_cap = max(1, TOTAL_NULL_WEIGHT_BUDGET // mechanism_count)
+        min_allowed_weights = min(min_allowed_weights, row_cap, int(subnet_n_raw or 0))
+        max_row_len = row_cap
 
     rate_limit = int(rate_raw or 0)
     if (
@@ -200,26 +295,47 @@ async def _preflight(substrate, hotkey_ss58: str, netuid: int, mechid: int) -> _
     return _Preflight(
         uid=uid,
         commit_reveal=bool(cr_raw),
-        min_allowed_weights=int(min_raw or 0),
+        min_allowed_weights=min_allowed_weights,
         max_weight_limit=int(max_raw) if max_raw is not None else U16_MAX,
+        max_row_len=max_row_len,
     )
 
 
 def _conform(
-    uids: list[int], weights: list[float], preflight: _Preflight, netuid: int
+    uids: list[int], weights: list[float], preflight: _Preflight, netuid: int, raw_u16: bool = False
 ) -> tuple[list[int], list[int]]:
     """Fit the weights to the subnet's hyperparameters and quantize them.
 
     Applies the ``max_weight_limit`` clip, quantizes to u16 (dropping zeros), and
     enforces ``min_allowed_weights`` on what will actually be submitted. A single
     self-weight is exempt from both constraints, matching the chain's rules.
+    On a Null subnet it also enforces the row cap before anything is signed or
+    encrypted: the chain cannot check a timelocked commit until its reveal, and
+    it skips a reveal whose row is above the cap.
     """
     is_self_weight = uids == [preflight.uid]
-    floats = list(weights)
-    if not is_self_weight and preflight.max_weight_limit < U16_MAX:
-        floats = clip_to_max_weight(floats, preflight.max_weight_limit / U16_MAX)
+    if raw_u16:
+        if len(uids) != len(weights) or any(u < 0 or u > U16_MAX for u in uids):
+            raise BittensorError("Raw weights require equal-length lists and u16 UIDs.")
+        if any(not isfinite(w) or w < 0 or w > U16_MAX or int(w) != w for w in weights):
+            raise BittensorError("Raw weights must be integers in 0..65535.")
+        pairs = [(uid, int(w)) for uid, w in zip(uids, weights) if w > 0]
+        norm_uids = [uid for uid, _ in pairs]
+        norm_vals = [value for _, value in pairs]
+        if not norm_vals:
+            raise BittensorError("All weights are zero; nothing to set.")
+        if not is_self_weight and max(norm_vals) * U16_MAX > preflight.max_weight_limit * sum(
+            norm_vals
+        ):
+            raise BittensorError(
+                "Raw weights exceed max_weight_limit; change the integer ratios or subnet limit."
+            )
+    else:
+        floats = list(weights)
+        if not is_self_weight and preflight.max_weight_limit < U16_MAX:
+            floats = clip_to_max_weight(floats, preflight.max_weight_limit / U16_MAX)
 
-    norm_uids, norm_vals = normalize(uids, floats)
+        norm_uids, norm_vals = normalize(uids, floats)
     if not norm_uids:
         raise BittensorError("All weights are zero; nothing to set.")
     if not is_self_weight and len(norm_uids) < preflight.min_allowed_weights:
@@ -228,7 +344,22 @@ def _conform(
             f"weights; only {len(norm_uids)} are nonzero after normalization.",
             code=ErrorCode.INVALID_ARGUMENT,
         )
+    if preflight.max_row_len is not None and len(norm_uids) > preflight.max_row_len:
+        raise ChainError(
+            f"Null subnet {netuid} accepts at most {preflight.max_row_len} weights in one "
+            f"row at its current mechanism count (2500 // mechanism count, at least 1); "
+            f"{len(norm_uids)} are nonzero after normalization.",
+            name="TooManyWeightsForNullMechanism",
+            code=ErrorCode.LIMIT_EXCEEDED,
+        )
     return norm_uids, norm_vals
+
+
+async def _ensure_raw_null(substrate, netuid: int) -> None:
+    """Raw integer submission is explicit and only available in Null mode."""
+    mode = await substrate.query("SubtensorModule", "SubnetEpochConsensus", [netuid])
+    if mode != "Null" and mode != {"Null": None}:
+        raise BittensorError("raw_u16 requires a subnet running Null consensus.")
 
 
 async def _build_timelocked(
@@ -240,6 +371,7 @@ async def _build_timelocked(
     values: list[int],
     version_key: int,
     commit_reveal_version: int,
+    for_hotkey: Optional[str] = None,
 ) -> BuiltCall:
     """Timelock-encrypt the weights and compose the commit call.
 
@@ -288,9 +420,11 @@ async def _build_timelocked(
         hotkey=hotkey_public_key,
     )
     call = await substrate.compose(
-        calls.SubtensorModule.commit_timelocked_mechanism_weights(
-            netuid=netuid,
-            mecid=mechid,
+        _for_call(
+            "commit_timelocked_mechanism_weights",
+            netuid,
+            mechid,
+            for_hotkey,
             commit=commit_bytes,
             reveal_round=reveal_round,
             commit_reveal_version=commit_reveal_version,
@@ -327,8 +461,12 @@ class SetWeights(Intent):
     are caught fast with the same error the chain would return; the rate-limit
     error says how many blocks to wait. The chain additionally enforces checks
     that are not preflighted: the hotkey must hold the minimum stake to set
-    weights, must hold a validator permit to set non-self weights (the subnet
-    owner is exempt), and ``version_key`` must not be older than the subnet's
+    weights and a validator permit. Null has one permit holder, the highest-stake
+    UID; self weights and subnet ownership do not bypass that permit. Yuma retains
+    its owner and self-weight exceptions. On a Null subnet one row holds at most
+    ``max(1, 2500 // mechanism_count)`` weights (2,500 with one mechanism, 156
+    with sixteen); a longer row is refused before it is signed or encrypted.
+    ``version_key`` must not be older than the subnet's
     required version. Prefer this over ``commit_weights``/``reveal_weights``
     unless you specifically need to force one path.
     """
@@ -338,6 +476,8 @@ class SetWeights(Intent):
     wraps = (
         ("SubtensorModule", "set_mechanism_weights"),
         ("SubtensorModule", "commit_timelocked_mechanism_weights"),
+        ("SubtensorModule", "set_mechanism_weights_for"),
+        ("SubtensorModule", "commit_timelocked_mechanism_weights_for"),
     )
 
     netuid: int = field(metadata={"help": NETUID_HELP})
@@ -345,30 +485,45 @@ class SetWeights(Intent):
     weights: Optional[list[float]] = field(default=None, metadata={"help": WEIGHTS_HELP})
     mechid: int = field(default=0, metadata={"help": MECHID_HELP})
     version_key: int = field(default=0, metadata={"help": VERSION_KEY_HELP})
+    for_hotkey: Optional[str] = field(default=None, metadata={"help": FOR_HOTKEY_HELP})
+    raw_u16: bool = field(
+        default=False,
+        metadata={
+            "help": "Preserve exact u16 integer ratios on Null subnets; no scaling or clipping."
+        },
+    )
 
     def __post_init__(self):
         self.uids, self.weights = _as_pairs(self.uids, self.weights)
 
     async def build(self, substrate, wallet: Any):
-        preflight = await _preflight(
-            substrate, self.hotkey_address(wallet), self.netuid, self.mechid
+        target_hotkey, target_public_key = _weight_keys(self, wallet, self.for_hotkey)
+        if self.for_hotkey is not None:
+            await _ensure_delegate(substrate, self.netuid, self.mechid, target_hotkey)
+        preflight = await _preflight(substrate, target_hotkey, self.netuid, self.mechid)
+        if self.raw_u16:
+            await _ensure_raw_null(substrate, self.netuid)
+        norm_uids, norm_vals = _conform(
+            self.uids, self.weights, preflight, self.netuid, self.raw_u16
         )
-        norm_uids, norm_vals = _conform(self.uids, self.weights, preflight, self.netuid)
         if preflight.commit_reveal:
             return await _build_timelocked(
                 substrate,
-                self.hotkey_public_key(wallet),
+                target_public_key,
                 self.netuid,
                 self.mechid,
                 norm_uids,
                 norm_vals,
                 self.version_key,
                 DEFAULT_COMMIT_REVEAL_VERSION,
+                self.for_hotkey,
             )
         return await substrate.compose(
-            calls.SubtensorModule.set_mechanism_weights(
-                netuid=self.netuid,
-                mecid=self.mechid,
+            _for_call(
+                "set_mechanism_weights",
+                self.netuid,
+                self.mechid,
+                self.for_hotkey,
                 dests=norm_uids,
                 weights=norm_vals,
                 version_key=self.version_key,
@@ -385,117 +540,17 @@ class SetWeights(Intent):
         return [self.summary(), f"submission path: {mode}"]
 
     async def warnings(self, substrate, signer_address: str) -> list[str]:
+        if self.for_hotkey is not None:
+            return await _delegate_warning(
+                substrate, self.netuid, self.mechid, self.for_hotkey, signer_address
+            )
+        if self.raw_u16:
+            return []
         warning = await _would_clip(substrate, self.netuid, self.weights)
         return [warning] if warning else []
 
     def summary(self) -> str:
         return f"set weights on netuid {self.netuid} for {len(self.uids)} uids"
-
-
-async def _root_weights_preflight(substrate, hotkey_ss58: str) -> None:
-    """Check root registration and the root weights rate limit before signing.
-
-    The root path has no commit-reveal and no max-weight/min-count
-    hyperparameters, so only the two checks that would reject an otherwise
-    well-formed submission are preflighted; stake and version-key checks stay
-    chain-side.
-    """
-    current_block = await substrate.block_number()
-    block_hash = await substrate.block_hash(current_block)
-    uid_raw, rate_raw, last_raw = await asyncio.gather(
-        substrate.query(*st.Uids, [0, hotkey_ss58], block_hash=block_hash),
-        substrate.query(*st.WeightsSetRateLimit, [0], block_hash=block_hash),
-        substrate.query(*st.LastUpdate, [0], block_hash=block_hash),
-    )
-    if uid_raw is None:
-        raise ChainError(
-            f"Hotkey {hotkey_ss58} is not registered on the root network (netuid 0).",
-            code=ErrorCode.NOT_REGISTERED,
-        )
-    uid = int(uid_raw)
-
-    rate_limit = int(rate_raw or 0)
-    if (
-        rate_limit
-        and isinstance(last_raw, (list, tuple))
-        and uid < len(last_raw)
-        and int(last_raw[uid]) > 0
-    ):
-        since = current_block - int(last_raw[uid])
-        if since < rate_limit:
-            remaining = rate_limit - since
-            seconds = remaining * await substrate.block_time()
-            raise ChainError(
-                f"Root weights were last set {since} blocks ago; the rate limit is "
-                f"{rate_limit} blocks. Retry in ~{remaining} blocks (~{int(seconds)}s).",
-                code=ErrorCode.RATE_LIMITED,
-            )
-
-
-@register
-@dataclass
-class SetRootWeights(Intent):
-    """Set how your root dividends are deployed across subnets (basket weights).
-
-    Declares the root validator's dividend distribution vector: each epoch
-    the chain sells the validator's root alpha dividend for TAO and splits it
-    across the listed subnets in proportion to these weights, buying each
-    subnet's alpha into the validator's basket — the escrowed
-    per-validator index fund that root stakers redeem with
-    ``claim_root_with_hotkey`` (or coldkey-wide ``claim_root``).
-    Netuid 0 is a valid destination: that share is held as TAO (root stake)
-    instead of subnet alpha, letting a validator keep part of the basket out
-    of subnet exposure. Weights are relative; they are max-upscaled and
-    quantized to u16 before submission, and zero weights are dropped. Signed
-    by the hotkey, which must be registered on the root network and hold the
-    minimum stake to set weights; the root weights rate limit applies, and
-    every destination must be netuid 0 or an existing subnet. At least 8
-    positive destinations are required (softened when fewer networks exist).
-    Validators with no stored root weights default to a balanced 1/n over
-    every live non-root subnet; set this vector to curate a different basket.
-    Read it back with the ``validator_root_weights`` read.
-    """
-
-    op = "set_root_weights"
-    signer = "hotkey"
-    wraps = (("SubtensorModule", "set_root_weights"),)
-
-    netuids: Optional[list[int]] = field(
-        default=None,
-        metadata={
-            "help": "Destination subnets, as a list parallel to weights (0 = hold as "
-            "TAO / root stake). Omit when weights is given as a netuid-to-weight mapping."
-        },
-    )
-    weights: Optional[list[float]] = field(
-        default=None,
-        metadata={
-            "help": "Relative weight per destination subnet: either a JSON object "
-            "mapping netuid to weight, or a list parallel to netuids. Values are "
-            "normalized and quantized before submission."
-        },
-    )
-
-    def __post_init__(self):
-        self.netuids, self.weights = _as_pairs(self.netuids, self.weights)
-
-    async def build(self, substrate, wallet: Any):
-        await _root_weights_preflight(substrate, self.hotkey_address(wallet))
-        dests, values = normalize(self.netuids, self.weights)
-        if not dests:
-            raise BittensorError("All weights are zero; nothing to set.")
-        return await substrate.compose(
-            calls.SubtensorModule.set_root_weights(
-                dests=dests,
-                weights=values,
-            )
-        )
-
-    def summary(self) -> str:
-        return f"set root dividend weights across {len(self.netuids)} destinations"
-
-    def touches_netuids(self) -> list[int]:
-        return list(self.netuids or [])
 
 
 @register
@@ -515,13 +570,23 @@ class CommitWeights(Intent):
 
     op = "commit_weights"
     signer = "hotkey"
-    wraps = (("SubtensorModule", "commit_timelocked_mechanism_weights"),)
+    wraps = (
+        ("SubtensorModule", "commit_timelocked_mechanism_weights"),
+        ("SubtensorModule", "commit_timelocked_mechanism_weights_for"),
+    )
 
     netuid: int = field(metadata={"help": NETUID_HELP})
     uids: Optional[list[int]] = field(default=None, metadata={"help": UIDS_HELP})
     weights: Optional[list[float]] = field(default=None, metadata={"help": WEIGHTS_HELP})
     mechid: int = field(default=0, metadata={"help": MECHID_HELP})
     version_key: int = field(default=0, metadata={"help": VERSION_KEY_HELP})
+    for_hotkey: Optional[str] = field(default=None, metadata={"help": FOR_HOTKEY_HELP})
+    raw_u16: bool = field(
+        default=False,
+        metadata={
+            "help": "Preserve exact u16 integer ratios on Null subnets; no scaling or clipping."
+        },
+    )
     commit_reveal_version: int = field(
         default=DEFAULT_COMMIT_REVEAL_VERSION,
         metadata={
@@ -534,22 +599,34 @@ class CommitWeights(Intent):
         self.uids, self.weights = _as_pairs(self.uids, self.weights)
 
     async def build(self, substrate, wallet: Any):
-        preflight = await _preflight(
-            substrate, self.hotkey_address(wallet), self.netuid, self.mechid
+        target_hotkey, target_public_key = _weight_keys(self, wallet, self.for_hotkey)
+        if self.for_hotkey is not None:
+            await _ensure_delegate(substrate, self.netuid, self.mechid, target_hotkey)
+        preflight = await _preflight(substrate, target_hotkey, self.netuid, self.mechid)
+        if self.raw_u16:
+            await _ensure_raw_null(substrate, self.netuid)
+        norm_uids, norm_vals = _conform(
+            self.uids, self.weights, preflight, self.netuid, self.raw_u16
         )
-        norm_uids, norm_vals = _conform(self.uids, self.weights, preflight, self.netuid)
         return await _build_timelocked(
             substrate,
-            self.hotkey_public_key(wallet),
+            target_public_key,
             self.netuid,
             self.mechid,
             norm_uids,
             norm_vals,
             self.version_key,
             self.commit_reveal_version,
+            self.for_hotkey,
         )
 
     async def warnings(self, substrate, signer_address: str) -> list[str]:
+        if self.for_hotkey is not None:
+            return await _delegate_warning(
+                substrate, self.netuid, self.mechid, self.for_hotkey, signer_address
+            )
+        if self.raw_u16:
+            return []
         warning = await _would_clip(substrate, self.netuid, self.weights)
         return [warning] if warning else []
 
@@ -576,7 +653,11 @@ class RevealWeights(Intent):
 
     op = "reveal_weights"
     signer = "hotkey"
-    wraps = (("SubtensorModule", "reveal_weights"),)
+    wraps = (
+        ("SubtensorModule", "reveal_weights"),
+        ("SubtensorModule", "reveal_mechanism_weights"),
+        ("SubtensorModule", "reveal_mechanism_weights_for"),
+    )
 
     netuid: int = field(metadata={"help": NETUID_HELP})
     uids: list[int] = field(
@@ -591,14 +672,20 @@ class RevealWeights(Intent):
     version_key: int = field(
         default=0, metadata={"help": "Version key used when the commit was made."}
     )
+    mechid: int = field(default=0, metadata={"help": MECHID_HELP})
+    for_hotkey: Optional[str] = field(default=None, metadata={"help": FOR_HOTKEY_HELP})
 
     async def build(self, substrate, wallet: Any):
         norm_uids, norm_vals = normalize(self.uids, self.weights)
         if not norm_uids:
             raise BittensorError("All weights are zero; nothing to reveal.")
+        if self.for_hotkey is not None:
+            await _ensure_delegate(substrate, self.netuid, self.mechid, self.for_hotkey)
         return await substrate.compose(
-            calls.SubtensorModule.reveal_weights(
-                netuid=self.netuid,
+            _reveal_call(
+                self.netuid,
+                self.mechid,
+                self.for_hotkey,
                 uids=norm_uids,
                 values=norm_vals,
                 salt=[int(x) for x in self.salt],
@@ -606,5 +693,104 @@ class RevealWeights(Intent):
             )
         )
 
+    async def warnings(self, substrate, signer_address: str) -> list[str]:
+        if self.for_hotkey is None:
+            return []
+        return await _delegate_warning(
+            substrate, self.netuid, self.mechid, self.for_hotkey, signer_address
+        )
+
     def summary(self) -> str:
         return f"reveal weights on netuid {self.netuid} for {len(self.uids)} uids"
+
+
+@register
+@dataclass
+class CommitWeightHash(Intent):
+    """Submit a legacy salt-based weight hash for one subnet mechanism.
+
+    Use this only with the legacy commit/reveal protocol, followed by
+    ``RevealWeights`` with the same mechanism, uids, values, salt, and version
+    key. Most validators should use ``CommitWeights`` for a timelocked commit
+    or ``SetWeights`` to select the subnet's configured path automatically.
+    With ``for_hotkey``, the signing hotkey must be that validator's authorized
+    delegate on this mechanism; the delegate pays the normal transaction fee.
+    """
+
+    op = "commit_weight_hash"
+    signer = "hotkey"
+    wraps = (
+        ("SubtensorModule", "commit_mechanism_weights"),
+        ("SubtensorModule", "commit_mechanism_weights_for"),
+    )
+
+    netuid: int = field(metadata={"help": NETUID_HELP})
+    commit_hash: str = field(metadata={"help": "Legacy weight commit hash (0x-prefixed H256)."})
+    mechid: int = field(default=0, metadata={"help": MECHID_HELP})
+    for_hotkey: Optional[str] = field(default=None, metadata={"help": FOR_HOTKEY_HELP})
+
+    async def build(self, substrate, wallet: Any):
+        if self.for_hotkey is not None:
+            await _ensure_delegate(substrate, self.netuid, self.mechid, self.for_hotkey)
+        return await substrate.compose(
+            _for_call(
+                "commit_mechanism_weights",
+                self.netuid,
+                self.mechid,
+                self.for_hotkey,
+                commit_hash=self.commit_hash,
+            )
+        )
+
+    async def warnings(self, substrate, signer_address: str) -> list[str]:
+        if self.for_hotkey is None:
+            return []
+        return await _delegate_warning(
+            substrate, self.netuid, self.mechid, self.for_hotkey, signer_address
+        )
+
+    def summary(self) -> str:
+        return f"commit weight hash on netuid {self.netuid}, mechanism {self.mechid}"
+
+
+@register
+@dataclass
+class SetMechWeightDelegate(Intent):
+    """Authorize or revoke one hotkey's weight delegate on one subnet mechanism.
+
+    Signed by the registered validator hotkey. The delegate may submit direct,
+    legacy commit/reveal, or timelocked weight calls *for* this hotkey and
+    mechanism only, paying normal transaction fees itself. Authorization does
+    not transfer stake or ownership and is independent on every mechanism.
+    Pass ``delegate=None`` (or use the CLI's ``weights delegate revoke``) to
+    revoke it. Existing delegated calls remain subject to the validator's
+    registration, permit, stake, rate-limit, and weight rules.
+    """
+
+    op = "set_mech_weight_delegate"
+    signer = "hotkey"
+    verify = "mech_weight_delegate"
+    wraps = (("SubtensorModule", "set_mech_weight_delegate"),)
+
+    netuid: int = field(metadata={"help": "Subnet containing the validator hotkey."})
+    mechid: int = field(default=0, metadata={"help": MECHID_HELP})
+    delegate: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": "Account authorized to submit weights for this hotkey; null revokes. "
+            "The runtime accepts any account, but delegated intents sign with a hotkey."
+        },
+    )
+
+    async def build(self, substrate, wallet: Any):
+        return await substrate.compose(
+            calls.Call(
+                "SubtensorModule",
+                "set_mech_weight_delegate",
+                {"netuid": self.netuid, "mecid": self.mechid, "delegate": self.delegate},
+            )
+        )
+
+    def summary(self) -> str:
+        action = f"authorize {self.delegate}" if self.delegate else "revoke weight delegate"
+        return f"{action} for the signing hotkey on netuid {self.netuid}, mechanism {self.mechid}"

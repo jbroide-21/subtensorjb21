@@ -47,6 +47,7 @@ frame_support::construct_runtime!(
         Crowdloan: pallet_crowdloan = 10,
         Proxy: pallet_subtensor_proxy = 11,
         AlphaAssets: pallet_alpha_assets = 12,
+        CommitmentsPallet: pallet_commitments = 13,
     }
 );
 
@@ -92,6 +93,7 @@ impl pallet_shield::Config for Test {
     type FindAuthors = ();
     type RuntimeCall = RuntimeCall;
     type ExtrinsicDecryptor = ();
+    type CarrierLocator = ();
     type WeightInfo = ();
 }
 
@@ -256,6 +258,7 @@ parameter_types! {
 }
 
 impl pallet_subtensor::Config for Test {
+    type HotkeyOwnerPolicy = ();
     type RuntimeCall = RuntimeCall;
     type Currency = Balances;
     type InitialIssuance = InitialIssuance;
@@ -339,6 +342,8 @@ impl pallet_subtensor::Config for Test {
     type InitialMaxEpochsPerBlock = MaxEpochsPerBlock;
     type WeightInfo = ();
     type AlphaAssets = AlphaAssets;
+    type Lending = ();
+    type LegacyAlphaCompatibility = frame_support::traits::ConstBool<false>;
 }
 
 // Swap-related parameter types
@@ -369,14 +374,66 @@ impl PrivilegeCmp<OriginCaller> for OriginPrivilegeCmp {
     }
 }
 
+pub struct TestCanCommit;
+impl pallet_commitments::CanCommit<AccountId> for TestCanCommit {
+    type Error = pallet_subtensor::Error<Test>;
+
+    fn validate(_: NetUid, _: &AccountId) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn validation_weight() -> Weight {
+        Weight::zero()
+    }
+}
+
+pub struct TestTempo;
+impl pallet_commitments::GetTempoInterface for TestTempo {
+    fn get_epoch_index(_: NetUid, block: u64) -> u64 {
+        block / 360
+    }
+}
+
+pub struct MaxCommitFields;
+impl frame_support::traits::Get<u32> for MaxCommitFields {
+    fn get() -> u32 {
+        16
+    }
+}
+impl scale_info::TypeInfo for MaxCommitFields {
+    type Identity = Self;
+
+    fn type_info() -> scale_info::Type {
+        scale_info::Type::builder()
+            .path(scale_info::Path::new("MaxCommitFields", module_path!()))
+            .composite(scale_info::build::Fields::unit())
+    }
+}
+
+impl pallet_commitments::Config for Test {
+    type Currency = Balances;
+    type WeightInfo = ();
+    type CanCommit = TestCanCommit;
+    type OnMetadataCommitment = ();
+    type MaxFields = MaxCommitFields;
+    type InitialDeposit = subtensor_runtime_common::ConstTao<0>;
+    type FieldDeposit = subtensor_runtime_common::ConstTao<0>;
+    type TempoInterface = TestTempo;
+    type CommitBurn = SubtensorModule;
+}
+
 pub struct CommitmentsI;
-impl CommitmentsInterface for CommitmentsI {
+impl CommitmentsInterface<AccountId> for CommitmentsI {
     fn purge_netuid(
         _netuid: NetUid,
         _weight_meter: &mut frame_support::weights::WeightMeter,
     ) -> bool {
         true
     }
+
+    fn purge_neuron(_netuid: NetUid, _account: &AccountId) {}
+
+    fn swap_neuron(_netuid: NetUid, _old_hotkey: &AccountId, _new_hotkey: &AccountId) {}
 }
 
 parameter_types! {
@@ -401,8 +458,10 @@ impl pallet_scheduler::Config for Test {
 }
 
 impl pallet_utility::Config for Test {
+    type SafeDerivationWeight = ();
     type RuntimeCall = RuntimeCall;
     type PalletsOrigin = OriginCaller;
+    type DerivedAccountPolicy = ();
     type WeightInfo = pallet_utility::weights::SubstrateWeight<Test>;
 }
 
@@ -439,9 +498,17 @@ impl ProxyInterface<U256> for FakeProxier {
         lease: &AccountId,
     ) -> DispatchResult {
         PROXIES.with_borrow_mut(|proxies| {
-            proxies.0.retain(|(b, l)| b != beneficiary && l != lease);
+            proxies.0.retain(|(b, l)| b != beneficiary || l != lease);
         });
         Ok(())
+    }
+
+    fn has_lease_beneficiary_proxy(lease: &AccountId, beneficiary: &AccountId) -> bool {
+        PROXIES.with_borrow(|proxies| proxies.0.contains(&(*lease, *beneficiary)))
+    }
+
+    fn has_delegator_proxies(_delegator: &AccountId) -> bool {
+        false
     }
 }
 
@@ -456,6 +523,7 @@ parameter_types! {
 }
 
 impl pallet_crowdloan::Config for Test {
+    type FinalizationCallFilter = frame_support::traits::Everything;
     type PalletId = CrowdloanPalletId;
     type Currency = Balances;
     type RuntimeCall = RuntimeCall;
@@ -486,6 +554,8 @@ parameter_types! {
 }
 
 impl pallet_proxy::Config for Test {
+    type SafeDerivationWeight = ();
+    type AccountPolicy = frame_support::traits::Everything;
     type RuntimeCall = RuntimeCall;
     type Currency = Balances;
     type ProxyType = subtensor_runtime_common::ProxyType;

@@ -5,22 +5,16 @@ import type { TypedApi } from "polkadot-api";
 import {
     addNewSubnetwork,
     addStake,
-    announceColdkeySwap,
     burnedRegister,
-    coldkeyHashBinary,
-    disputeColdkeySwap,
     forceSetBalance,
     generateKeyringPair,
     getBalance,
-    getColdkeySwapAnnouncement,
-    getColdkeySwapDispute,
     getHotkeyOwner,
     getOwnedHotkeys,
     getStake,
     getStakingHotkeys,
     getSubnetOwner,
     startCall,
-    sudoResetColdkeySwap,
     sudoSwapColdkey,
     tao,
 } from "../../utils";
@@ -38,41 +32,7 @@ describeSuite({
 
         it({
             id: "T01",
-            title: "reset as root: clears announcement and dispute",
-            test: async () => {
-                const oldColdkey = generateKeyringPair("sr25519");
-                const newColdkey = generateKeyringPair("sr25519");
-                await forceSetBalance(api, oldColdkey.address);
-
-                // Announce and dispute
-                await announceColdkeySwap(api, oldColdkey, coldkeyHashBinary(newColdkey));
-                await disputeColdkeySwap(api, oldColdkey);
-                log("Announced + disputed");
-
-                // Verify storage before reset
-                const annBefore = await getColdkeySwapAnnouncement(api, oldColdkey.address);
-                expect(annBefore, "announcement should exist before reset").not.toBeNull();
-
-                // Reset via sudo
-                await sudoResetColdkeySwap(api, oldColdkey.address);
-                log("Reset via sudo");
-
-                // Verify storage cleared
-                const annAfter = await getColdkeySwapAnnouncement(api, oldColdkey.address);
-                expect(annAfter, "announcement should be cleared").toBeNull();
-                const dispAfter = await getColdkeySwapDispute(api, oldColdkey.address);
-                expect(dispAfter, "dispute should be cleared").toBeNull();
-                log("Storage cleared");
-
-                // Re-announce should succeed
-                await announceColdkeySwap(api, oldColdkey, coldkeyHashBinary(newColdkey));
-                log("Re-announce after reset succeeded");
-            },
-        });
-
-        it({
-            id: "T02",
-            title: "instant swap as root: transfers stake and ownership across multiple subnets",
+            title: "swap as root through sudo_as: transfers stake and ownership across multiple subnets",
             test: async () => {
                 const oldColdkey = generateKeyringPair("sr25519");
                 const newColdkey = generateKeyringPair("sr25519");
@@ -99,10 +59,11 @@ describeSuite({
                 const stake2Before = await getStake(api, hotkey1.address, oldColdkey.address, netuid2);
                 expect(stake1Before, "should have stake on subnet1").toBeGreaterThan(0n);
                 expect(stake2Before, "should have stake on subnet2").toBeGreaterThan(0n);
+                const balanceBefore = await getBalance(api, oldColdkey.address);
                 log(`Before — subnet1 stake: ${stake1Before}, subnet2 stake: ${stake2Before}`);
 
                 // Sudo swap
-                await sudoSwapColdkey(api, oldColdkey.address, newColdkey.address, 0n);
+                await sudoSwapColdkey(api, oldColdkey.address, newColdkey.address);
                 log("Sudo swap executed");
 
                 // Verify both subnets' stake migrated
@@ -142,33 +103,13 @@ describeSuite({
                     "old coldkey should have no staking hotkeys"
                 ).toBe(0);
                 expect(await getBalance(api, oldColdkey.address), "old coldkey balance should be 0").toBe(0n);
+                const swapCost = await api.constants.SubtensorModule.KeySwapCost();
+                expect(
+                    await getBalance(api, newColdkey.address),
+                    "new coldkey should hold the balance less the key swap cost"
+                ).toBe(balanceBefore - swapCost);
 
                 log("All state migrated across both subnets");
-            },
-        });
-
-        it({
-            id: "T03",
-            title: "instant swap as root: clears pending announcement",
-            test: async () => {
-                const oldColdkey = generateKeyringPair("sr25519");
-                const newColdkey = generateKeyringPair("sr25519");
-                const decoy = generateKeyringPair("sr25519");
-                await forceSetBalance(api, oldColdkey.address);
-
-                // Announce for decoy
-                await announceColdkeySwap(api, oldColdkey, coldkeyHashBinary(decoy));
-                const annBefore = await getColdkeySwapAnnouncement(api, oldColdkey.address);
-                expect(annBefore, "announcement should exist").not.toBeNull();
-                log("Pending announcement exists");
-
-                // Sudo swap with different key
-                await sudoSwapColdkey(api, oldColdkey.address, newColdkey.address, 0n);
-
-                // Announcement should be cleared
-                const annAfter = await getColdkeySwapAnnouncement(api, oldColdkey.address);
-                expect(annAfter, "announcement should be cleared after root swap").toBeNull();
-                log("Announcement cleared by root swap");
             },
         });
     },

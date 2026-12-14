@@ -23,7 +23,7 @@ from ._substrate import Substrate
 from .client import BlockHeader, Client
 from .intents import Policy
 from .namespaces import NAMESPACES
-from .settings import DEFAULT_NETWORK
+from .settings import DEFAULT_ERA_PERIOD, DEFAULT_NETWORK, MEV_SHIELD_ERA_PERIOD
 from .snapshot import Snapshot
 
 _NAMESPACES = tuple(NAMESPACES)
@@ -153,8 +153,16 @@ class SyncSnapshot:
     def runtime(self, method, params: list):
         return self._call(self._snapshot.runtime(method, params))
 
+    def decode_commitment_registration(self, data: Any):
+        return self._call(self._snapshot.decode_commitment_registration(data))
+
     def constant(self, item):
         return self._call(self._snapshot.constant(item))
+
+    @property
+    def spec_version(self) -> int:
+        """The runtime spec version in this snapshot's state."""
+        return self._call(self._snapshot.spec_version())
 
     def timestamp(self):
         return self._call(self._snapshot.timestamp())
@@ -187,9 +195,11 @@ class SyncClient:
     chain: _SyncNamespace
     delegation: _SyncNamespace
     epochs: _SyncNamespace
+    gamma: _SyncNamespace
     hyperparameters: _SyncNamespace
     identity: _SyncNamespace
     leasing: _SyncNamespace
+    lending: _SyncNamespace
     locks: _SyncNamespace
     neurons: _SyncNamespace
     prices: _SyncNamespace
@@ -230,15 +240,18 @@ class SyncClient:
         self.chain = _SyncNamespace(self._client.chain, self._call)
         self.delegation = _SyncNamespace(self._client.delegation, self._call)
         self.epochs = _SyncNamespace(self._client.epochs, self._call)
+        self.gamma = _SyncNamespace(self._client.gamma, self._call)
         self.hyperparameters = _SyncNamespace(self._client.hyperparameters, self._call)
         self.identity = _SyncNamespace(self._client.identity, self._call)
         self.leasing = _SyncNamespace(self._client.leasing, self._call)
+        self.lending = _SyncNamespace(self._client.lending, self._call)
         self.locks = _SyncNamespace(self._client.locks, self._call)
         self.neurons = _SyncNamespace(self._client.neurons, self._call)
         self.prices = _SyncNamespace(self._client.prices, self._call)
         self.staking = _SyncNamespace(self._client.staking, self._call)
         self.subnets = _SyncNamespace(self._client.subnets, self._call)
         self.weights = _SyncNamespace(self._client.weights, self._call)
+        self.limit_orders = _SyncNamespace(self._client.limit_orders, self._call)
 
     # Lifecycle ----------------------------------------------------------------
 
@@ -319,6 +332,11 @@ class SyncClient:
         return self._call(self._client.block())
 
     @property
+    def finalized_block(self) -> int:
+        """Current finalized chain block number. Reads the chain on every access."""
+        return self._call(self._client.finalized_block())
+
+    @property
     def time(self) -> datetime:
         """UTC timestamp of the current chain head block. Reads the chain on
         every access; ``timestamp(block=...)`` reads another block's time."""
@@ -352,8 +370,15 @@ class SyncClient:
     def wait_for_epoch(self, netuid: int, *, timeout=None):
         return self._call(self._client.wait_for_epoch(netuid, timeout=timeout))
 
-    def query(self, item, params: Optional[list] = None, *, block: Optional[int] = None):
-        return self._call(self._client.query(item, params, block=block))
+    def query(
+        self,
+        item,
+        params: Optional[list] = None,
+        *,
+        block: Optional[int] = None,
+        block_hash: Optional[str] = None,
+    ):
+        return self._call(self._client.query(item, params, block=block, block_hash=block_hash))
 
     def query_map(self, item, params: Optional[list] = None, *, block: Optional[int] = None):
         return self._call(self._client.query_map(item, params, block=block))
@@ -369,6 +394,9 @@ class SyncClient:
 
     def decode_scale(self, type_string: str, data):
         return self._call(self._client.decode_scale(type_string, data))
+
+    def decode_commitment_registration(self, data: Any, *, block: Optional[int] = None):
+        return self._call(self._client.decode_commitment_registration(data, block=block))
 
     def at(self, block: Optional[int] = None) -> SyncSnapshot:
         """A read-only view pinned to ``block``: blocking namespaces, reads,
@@ -399,11 +427,78 @@ class SyncClient:
     def reads(self) -> list[dict]:
         return self._client.reads()
 
+    def mine_pow_registration(
+        self,
+        netuid: int,
+        hotkey_ss58: str,
+        coldkey_ss58: str,
+        *,
+        workers: int = 4,
+        max_seconds: float = 300,
+        backend: str = "auto",
+        device_ids: tuple[int, ...] | None = None,
+    ):
+        """Mine a fresh public challenge for fee-free subnet registration."""
+        return self._call(
+            self._client.mine_pow_registration(
+                netuid,
+                hotkey_ss58,
+                coldkey_ss58,
+                workers=workers,
+                max_seconds=max_seconds,
+                backend=backend,
+                device_ids=device_ids,
+            )
+        )
+
     def submit_call(self, call, wallet, **kwargs):
         return self._call(self._client.submit_call(call, wallet, **kwargs))
 
+    def register_wallet(
+        self,
+        wallet,
+        *,
+        payer,
+        roles=("coldkey", "hotkey"),
+        max_registration_deposit=None,
+        on_registration_sponsorship=None,
+    ):
+        """Register hashed keys through required Shield and wait for finalization."""
+        from .registration_sponsorship import validate_registration_deposit_limit
+        from .wallet_registration import (
+            WalletRegistrationError,
+            empty_registration_result,
+            registration_targets,
+        )
+
+        # _call connects before running the coroutine; keep fixed-key creation offline.
+        try:
+            roles = tuple(roles) if not isinstance(roles, str) else roles
+            validate_registration_deposit_limit(max_registration_deposit)
+            if not registration_targets(wallet, roles)[1]:
+                return empty_registration_result()
+            return self._call(
+                self._client.register_wallet(
+                    wallet,
+                    payer=payer,
+                    roles=roles,
+                    max_registration_deposit=max_registration_deposit,
+                    on_registration_sponsorship=on_registration_sponsorship,
+                )
+            )
+        except WalletRegistrationError:
+            raise
+        except Exception as error:
+            raise WalletRegistrationError(str(error), wallet=wallet) from error
+
     def prepare_call(self, call, *, address, **kwargs):
         return self._call(self._client.prepare_call(call, address=address, **kwargs))
+
+    def prepare_mldsa_call(self, call, *, descriptor, **kwargs):
+        return self._call(self._client.prepare_mldsa_call(call, descriptor=descriptor, **kwargs))
+
+    def prepare_pq_call(self, call, *, descriptor, **kwargs):
+        return self._call(self._client.prepare_pq_call(call, descriptor=descriptor, **kwargs))
 
     def submit_signature(self, unsigned, signature, **kwargs):
         return self._call(self._client.submit_signature(unsigned, signature, **kwargs))
@@ -414,9 +509,51 @@ class SyncClient:
     def estimate_weight(self, call, *, address):
         return self._call(self._client.estimate_weight(call, address=address))
 
-    def multisig(self, signatories, threshold):
-        multi = self._call(self._client.multisig(signatories, threshold))
+    def multisig(self, signatories, threshold, *, account_mode="legacy"):
+        multi = self._call(self._client.multisig(signatories, threshold, account_mode=account_mode))
         return _SyncNamespace(multi, self._call)
+
+    def preflight(
+        self,
+        intent,
+        wallet,
+        *,
+        proxy_for=None,
+        proxy_type=None,
+        shielded=None,
+        period=DEFAULT_ERA_PERIOD,
+        proxied_carrier=False,
+    ):
+        return self._call(
+            self._client.preflight(
+                intent,
+                wallet,
+                proxy_for=proxy_for,
+                proxy_type=proxy_type,
+                shielded=shielded,
+                period=period,
+                proxied_carrier=proxied_carrier,
+            )
+        )
+
+    def estimate_shielded_carrier_fee(
+        self,
+        fee_payer,
+        call,
+        *,
+        period=MEV_SHIELD_ERA_PERIOD,
+        carrier_real=None,
+        carrier_proxy_type=None,
+    ):
+        return self._call(
+            self._client.estimate_shielded_carrier_fee(
+                fee_payer,
+                call,
+                period=period,
+                carrier_real=carrier_real,
+                carrier_proxy_type=carrier_proxy_type,
+            )
+        )
 
     def plan(self, intent, wallet, **kwargs):
         return self._call(self._client.plan(intent, wallet, **kwargs))

@@ -1,5 +1,6 @@
 use super::*;
 use crate::epoch::math::*;
+use crate::weights::WeightInfo;
 use crate::{Error, MAX_COMMIT_REVEAL_PEROIDS, MIN_COMMIT_REVEAL_PEROIDS};
 use codec::Compact;
 use frame_support::dispatch::DispatchResult;
@@ -13,6 +14,282 @@ use sp_std::{collections::btree_set::BTreeSet, collections::vec_deque::VecDeque,
 use subtensor_runtime_common::{MechId, NetUid, NetUidStorageIndex};
 
 impl<T: Config> Pallet<T> {
+    /// Grant or revoke permission to set weights for this hotkey on one mechanism.
+    pub fn do_set_mech_weight_delegate(
+        origin: OriginFor<T>,
+        netuid: NetUid,
+        mecid: MechId,
+        delegate: Option<T::AccountId>,
+    ) -> DispatchResult {
+        let hotkey = ensure_signed(origin)?;
+        Self::ensure_mechanism_exists(netuid, mecid)?;
+        ensure!(
+            Uids::<T>::contains_key(netuid, &hotkey),
+            Error::<T>::HotKeyNotRegisteredInSubNet
+        );
+        ensure!(
+            !Self::mech_weight_delegate_lifecycle_pending(netuid, &hotkey),
+            Error::<T>::NotMechWeightDelegate
+        );
+        if let Some(delegate) = &delegate {
+            Self::ensure_hotkey_owner_policy(delegate, &hotkey)?;
+        }
+        let index = Self::get_mechanism_storage_index(netuid, mecid);
+        if delegate.is_none() {
+            MechWeightDelegate::<T>::remove((index, &hotkey));
+            MechWeightDelegateTargets::<T>::remove((netuid, &hotkey, mecid));
+        } else {
+            MechWeightDelegateTargets::<T>::insert((netuid, &hotkey, mecid), ());
+            if let Some(delegate) = &delegate {
+                MechWeightDelegate::<T>::insert((index, &hotkey), delegate);
+            }
+        }
+        Self::deposit_event(Event::MechWeightDelegateSet {
+            netuid,
+            mecid,
+            hotkey,
+            delegate,
+        });
+        Ok(())
+    }
+
+    /// Verify `signer` is the active mechanism weight delegate for `hotkey`.
+    pub(crate) fn check_mech_weight_delegate(
+        signer: &T::AccountId,
+        netuid: NetUid,
+        mecid: MechId,
+        hotkey: &T::AccountId,
+    ) -> Result<(), Error<T>> {
+        Self::ensure_mechanism_exists(netuid, mecid)
+            .map_err(|_| Error::<T>::MechanismDoesNotExist)?;
+        let index = Self::get_mechanism_storage_index(netuid, mecid);
+        ensure!(
+            Uids::<T>::contains_key(netuid, hotkey),
+            Error::<T>::NotMechWeightDelegate
+        );
+        ensure!(
+            !Self::mech_weight_delegate_lifecycle_pending(netuid, hotkey),
+            Error::<T>::NotMechWeightDelegate
+        );
+        ensure!(
+            MechWeightDelegate::<T>::get((index, hotkey)).as_ref() == Some(signer),
+            Error::<T>::NotMechWeightDelegate
+        );
+        Self::ensure_hotkey_owner_policy(signer, hotkey)
+            .map_err(|_| Error::<T>::HotkeyOwnerPolicyViolation)?;
+        Ok(())
+    }
+
+    /// Authenticate the delegate, then use the validator's identity for every weight rule.
+    fn ensure_mech_weight_delegate(
+        origin: OriginFor<T>,
+        netuid: NetUid,
+        mecid: MechId,
+        hotkey: &T::AccountId,
+    ) -> Result<T::AccountId, DispatchError> {
+        let signer = ensure_signed(origin)?;
+        Self::check_mech_weight_delegate(&signer, netuid, mecid, hotkey)?;
+        Ok(signer)
+    }
+
+    pub fn do_set_mechanism_weights_for(
+        origin: OriginFor<T>,
+        netuid: NetUid,
+        mecid: MechId,
+        hotkey: T::AccountId,
+        uids: Vec<u16>,
+        weights: Vec<u16>,
+        version_key: u64,
+    ) -> DispatchResult {
+        Self::ensure_mech_weight_delegate(origin, netuid, mecid, &hotkey)?;
+        Self::internal_set_weights(netuid, mecid, hotkey, uids, weights, version_key)
+    }
+
+    pub fn do_commit_mechanism_weights_for(
+        origin: OriginFor<T>,
+        netuid: NetUid,
+        mecid: MechId,
+        hotkey: T::AccountId,
+        commit_hash: H256,
+    ) -> DispatchResult {
+        Self::ensure_mech_weight_delegate(origin, netuid, mecid, &hotkey)?;
+        Self::internal_commit_weights(netuid, mecid, hotkey, commit_hash)
+    }
+
+    pub fn do_reveal_mechanism_weights_for(
+        origin: OriginFor<T>,
+        netuid: NetUid,
+        mecid: MechId,
+        hotkey: T::AccountId,
+        uids: Vec<u16>,
+        values: Vec<u16>,
+        salt: Vec<u16>,
+        version_key: u64,
+    ) -> DispatchResult {
+        Self::ensure_mech_weight_delegate(origin, netuid, mecid, &hotkey)?;
+        Self::internal_reveal_weights(netuid, mecid, hotkey, uids, values, salt, version_key)
+    }
+
+    pub fn do_commit_timelocked_mechanism_weights_for(
+        origin: OriginFor<T>,
+        netuid: NetUid,
+        mecid: MechId,
+        hotkey: T::AccountId,
+        commit: BoundedVec<u8, ConstU32<MAX_CRV3_COMMIT_SIZE_BYTES>>,
+        reveal_round: u64,
+        commit_reveal_version: u16,
+    ) -> DispatchResult {
+        Self::ensure_mech_weight_delegate(origin, netuid, mecid, &hotkey)?;
+        Self::internal_commit_timelocked_weights(
+            netuid,
+            mecid,
+            hotkey,
+            commit,
+            reveal_round,
+            commit_reveal_version,
+        )
+    }
+
+    pub(crate) fn ensure_null_weight_permit(netuid: NetUid, who: &T::AccountId) -> DispatchResult {
+        if Self::get_epoch_consensus(netuid) == EpochConsensus::Null {
+            let uid = Self::get_uid_for_net_and_hotkey(netuid, who)?;
+            ensure!(
+                Self::get_validator_permit_for_uid(netuid, uid),
+                Error::<T>::NeuronNoValidatorPermit
+            );
+        }
+        Ok(())
+    }
+
+    /// Row capacity for a Null mechanism, sharing the existing full-row budget
+    /// across the current mechanism count. At one mechanism this is exactly
+    /// `TOTAL_NULL_WEIGHT_BUDGET`, so the existing UID-count check is unchanged.
+    pub fn max_null_weights_per_row(netuid: NetUid) -> u16 {
+        crate::subnets::mechanism::TOTAL_NULL_WEIGHT_BUDGET
+            .checked_div(u16::from(u8::from(Self::get_current_mechanism_count(
+                netuid,
+            ))))
+            .unwrap_or(0)
+            .max(1)
+    }
+
+    pub(crate) fn ensure_null_weight_row_limit(
+        netuid: NetUid,
+        row_len: usize,
+    ) -> Result<(), Error<T>> {
+        if Self::get_epoch_consensus(netuid) == EpochConsensus::Null {
+            ensure!(
+                row_len <= usize::from(Self::max_null_weights_per_row(netuid)),
+                Error::<T>::TooManyWeightsForNullMechanism
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_timelocked_commit_size(
+        netuid: NetUid,
+        commit_len: usize,
+    ) -> Result<(), Error<T>> {
+        let payload_limit = if Self::get_epoch_consensus(netuid) == EpochConsensus::Null {
+            let count = usize::from(u8::from(Self::get_current_mechanism_count(netuid)));
+            (MAX_CRV3_COMMIT_SIZE_BYTES as usize)
+                .checked_div(count)
+                .ok_or(Error::<T>::InvalidValue)?
+        } else {
+            YUMA_COMMIT_SIZE_BYTES as usize
+        };
+        ensure!(
+            commit_len <= payload_limit,
+            Error::<T>::CommitPayloadTooLarge
+        );
+        Ok(())
+    }
+
+    /// Keep the released Yuma cost path, reserving a separate envelope for Null.
+    pub fn timelock_weight_for_mode(netuid: NetUid, yuma: Weight, null: Weight) -> Weight {
+        let weight = if Self::get_epoch_consensus(netuid) == EpochConsensus::Null {
+            null
+        } else {
+            yuma
+        };
+        weight.saturating_add(T::DbWeight::get().reads(1))
+    }
+
+    /// Pre-dispatch weight of `batch_set_weights`: the batch overhead plus one full
+    /// weight-setting unit per item, sized by that item's uid count. Every item runs a
+    /// complete `do_set_weights`, so a constant per-batch weight would let one call book a
+    /// fraction of the work it performs.
+    pub fn set_weights_weight(netuid: NetUid, uids: u32) -> Weight {
+        Self::timelock_weight_for_mode(
+            netuid,
+            <T as Config>::WeightInfo::set_weights(),
+            <T as Config>::WeightInfo::set_mechanism_weights_null(uids),
+        )
+    }
+
+    pub fn set_mechanism_weights_weight(netuid: NetUid, uids: u32) -> Weight {
+        Self::timelock_weight_for_mode(
+            netuid,
+            <T as Config>::WeightInfo::set_mechanism_weights(uids),
+            <T as Config>::WeightInfo::set_mechanism_weights_null(uids),
+        )
+    }
+
+    pub fn batch_set_weights_weight(
+        netuids: &[Compact<NetUid>],
+        weights: &[Vec<(Compact<u16>, Compact<u16>)>],
+    ) -> Weight {
+        weights.iter().enumerate().fold(
+            <T as Config>::WeightInfo::batch_set_weights(),
+            |acc, (index, item)| {
+                let netuid = netuids
+                    .get(index)
+                    .map(|netuid| netuid.0)
+                    .unwrap_or(NetUid::ROOT);
+                acc.saturating_add(Self::set_mechanism_weights_weight(
+                    netuid,
+                    item.len() as u32,
+                ))
+            },
+        )
+    }
+
+    /// Pre-dispatch weight of `batch_commit_weights`: the batch overhead plus one commit
+    /// unit per item.
+    pub fn batch_commit_weights_weight(items: u32) -> Weight {
+        <T as Config>::WeightInfo::batch_commit_weights().saturating_add(
+            <T as Config>::WeightInfo::commit_weights().saturating_mul(u64::from(items)),
+        )
+    }
+
+    /// Pre-dispatch weight of `reveal_weights`, sized by the number of revealed uids (the
+    /// same work as `reveal_mechanism_weights` on the main mechanism).
+    pub fn reveal_weights_weight(netuid: NetUid, uids: u32) -> Weight {
+        Self::timelock_weight_for_mode(
+            netuid,
+            <T as Config>::WeightInfo::reveal_weights()
+                .max(<T as Config>::WeightInfo::reveal_mechanism_weights(uids)),
+            <T as Config>::WeightInfo::reveal_mechanism_weights_null(uids),
+        )
+    }
+
+    pub fn reveal_mechanism_weights_weight(netuid: NetUid, uids: u32) -> Weight {
+        Self::timelock_weight_for_mode(
+            netuid,
+            <T as Config>::WeightInfo::reveal_mechanism_weights(uids),
+            <T as Config>::WeightInfo::reveal_mechanism_weights_null(uids),
+        )
+    }
+
+    /// Pre-dispatch weight of `batch_reveal_weights`: the batch overhead plus one reveal unit
+    /// per item, sized by that item's uid count.
+    pub fn batch_reveal_weights_weight(netuid: NetUid, uids_list: &[Vec<u16>]) -> Weight {
+        uids_list.iter().fold(
+            <T as Config>::WeightInfo::batch_reveal_weights(),
+            |acc, uids| acc.saturating_add(Self::reveal_weights_weight(netuid, uids.len() as u32)),
+        )
+    }
+
     /// The implementation for committing weight hashes.
     ///
     /// # Arguments
@@ -29,7 +306,8 @@ impl<T: Config> Pallet<T> {
     ///
     /// * `CommittingWeightsTooFast`: Raised if the hotkey's commit rate exceeds the permitted limit.
     ///
-    /// * `TooManyUnrevealedCommits`: Raised if the hotkey has reached the maximum number of unrevealed commits.
+    /// * `TooManyUnrevealedCommits`: The hotkey has 10 unexpired hash commits in
+    ///   `WeightCommits` for this subnet mechanism.
     ///
     /// # Events
     /// * `WeightsCommitted`: Emitted upon successfully storing the weight hash.
@@ -38,7 +316,7 @@ impl<T: Config> Pallet<T> {
         netuid: NetUid,
         commit_hash: H256,
     ) -> DispatchResult {
-        Self::internal_commit_weights(origin, netuid, MechId::MAIN, commit_hash)
+        Self::internal_commit_weights(netuid, MechId::MAIN, ensure_signed(origin)?, commit_hash)
     }
 
     pub fn do_commit_mechanism_weights(
@@ -47,13 +325,13 @@ impl<T: Config> Pallet<T> {
         mecid: MechId,
         commit_hash: H256,
     ) -> DispatchResult {
-        Self::internal_commit_weights(origin, netuid, mecid, commit_hash)
+        Self::internal_commit_weights(netuid, mecid, ensure_signed(origin)?, commit_hash)
     }
 
     fn internal_commit_weights(
-        origin: OriginFor<T>,
         netuid: NetUid,
         mecid: MechId,
+        who: T::AccountId,
         commit_hash: H256,
     ) -> DispatchResult {
         // Ensure netuid and mecid exist
@@ -62,8 +340,8 @@ impl<T: Config> Pallet<T> {
         // Calculate subnet storage index
         let netuid_index = Self::get_mechanism_storage_index(netuid, mecid);
 
-        // 1. Verify the caller's signature (hotkey).
-        let who = ensure_signed(origin)?;
+        // Authentication has already established that `who` is the acting validator.
+        Self::ensure_null_weight_permit(netuid, &who)?;
 
         log::debug!("do_commit_weights(hotkey: {who:?}, netuid: {netuid:?})");
 
@@ -135,7 +413,9 @@ impl<T: Config> Pallet<T> {
 
     /// The implementation for the extrinsic batch_commit_weights.
     ///
-    /// This call runs a batch of commit weights calls, continuing on errors.
+    /// This call runs a batch of commit weights calls. Transaction-pool and dispatch guards
+    /// validate every item's preconditions and rate limits up front; remaining dispatch errors
+    /// emit `BatchWeightItemFailed` and continue.
     ///
     /// # Arguments
     /// * `origin`: The signature of the calling hotkey.
@@ -226,8 +506,10 @@ impl<T: Config> Pallet<T> {
     /// 2. Ensures commit-reveal is enabled **and** the supplied
     ///    `commit_reveal_version` is current.
     /// 3. Enforces per-neuron rate-limiting via [`Pallet::check_rate_limit`].
-    /// 4. Rejects the call when the hotkey already has ≥ 10 unrevealed commits in
-    ///    the current epoch.
+    /// 4. For Yuma, rejects the call when the hotkey has reached the subnet's
+    ///    `MaxTimelockedCommitsPerHotkey` for this mechanism and commit epoch.
+    ///    A configured cap of zero rejects new commits even for an empty queue.
+    ///    Null consensus has separate queue admission limits.
     /// 5. Appends `(hotkey, commit_block, commit, reveal_round)` to
     ///    `TimelockedWeightCommits[netuid][epoch]`.
     /// 6. Emits `TimelockedWeightsCommitted` with the Blake2 hash of `commit`.
@@ -239,7 +521,8 @@ impl<T: Config> Pallet<T> {
     /// * `IncorrectCommitRevealVersion` – Provided version ≠ runtime version.
     /// * `HotKeyNotRegisteredInSubNet` – Caller’s hotkey is not registered.
     /// * `CommittingWeightsTooFast` – Caller exceeds commit-rate limit.
-    /// * `TooManyUnrevealedCommits` – Caller already has 10 unrevealed commits.
+    /// * `TooManyUnrevealedCommits` – On Yuma, the hotkey has reached the
+    ///   configured timelocked commit cap (which may be zero).
     ///
     /// # Events
     /// * `TimelockedWeightsCommitted(hotkey, netuid, commit_hash, reveal_round)` – Fired after the commit is successfully stored.
@@ -251,9 +534,9 @@ impl<T: Config> Pallet<T> {
         commit_reveal_version: u16,
     ) -> DispatchResult {
         Self::internal_commit_timelocked_weights(
-            origin,
             netuid,
             MechId::MAIN,
+            ensure_signed(origin)?,
             commit,
             reveal_round,
             commit_reveal_version,
@@ -269,9 +552,9 @@ impl<T: Config> Pallet<T> {
         commit_reveal_version: u16,
     ) -> DispatchResult {
         Self::internal_commit_timelocked_weights(
-            origin,
             netuid,
             mecid,
+            ensure_signed(origin)?,
             commit,
             reveal_round,
             commit_reveal_version,
@@ -279,9 +562,9 @@ impl<T: Config> Pallet<T> {
     }
 
     pub fn internal_commit_timelocked_weights(
-        origin: OriginFor<T>,
         netuid: NetUid,
         mecid: MechId,
+        who: T::AccountId,
         commit: BoundedVec<u8, ConstU32<MAX_CRV3_COMMIT_SIZE_BYTES>>,
         reveal_round: u64,
         commit_reveal_version: u16,
@@ -292,8 +575,8 @@ impl<T: Config> Pallet<T> {
         // Calculate netuid storage index
         let netuid_index = Self::get_mechanism_storage_index(netuid, mecid);
 
-        // 1. Verify the caller's signature (hotkey).
-        let who = ensure_signed(origin)?;
+        // Authentication has already established that `who` is the acting validator.
+        Self::ensure_null_weight_permit(netuid, &who)?;
 
         log::debug!("do_commit_v3_weights(hotkey: {who:?}, netuid: {netuid:?})");
 
@@ -328,6 +611,30 @@ impl<T: Config> Pallet<T> {
         // Key the commit by the epoch it belongs to under the stateful counter.
         let cur_epoch = Self::current_epoch_with_lookahead(netuid);
 
+        if Self::get_epoch_consensus(netuid) == EpochConsensus::Null {
+            let commit_hash = BlakeTwo256::hash(&commit);
+            Self::enqueue_null_timelock(
+                &who,
+                netuid,
+                mecid,
+                commit,
+                cur_block,
+                cur_epoch,
+                reveal_round,
+            )?;
+            Self::deposit_event(Event::TimelockedWeightsCommitted(
+                who.clone(),
+                netuid_index,
+                commit_hash,
+                reveal_round,
+            ));
+            Self::set_last_update_for_uid(netuid_index, neuron_uid, commit_block);
+            return Ok(());
+        }
+        Self::ensure_timelocked_commit_size(netuid, commit.len())?;
+
+        let max_commits = usize::from(Self::get_max_timelocked_commits_per_hotkey(netuid));
+
         TimelockedWeightCommits::<T>::try_mutate(
             netuid_index,
             cur_epoch,
@@ -339,7 +646,7 @@ impl<T: Config> Pallet<T> {
                     .filter(|(account, _, _, _)| account == &who)
                     .count();
                 ensure!(
-                    unrevealed_commits_for_who < 10,
+                    unrevealed_commits_for_who < max_commits,
                     Error::<T>::TooManyUnrevealedCommits
                 );
 
@@ -363,6 +670,133 @@ impl<T: Config> Pallet<T> {
                 Ok(())
             },
         )
+    }
+
+    /// Exact eligibility and stake ordering used by Null epochs, computed only
+    /// for the bounded set of queued hotkeys. UID order breaks stake ties.
+    fn null_commit_priority(
+        netuid: NetUid,
+        who: &T::AccountId,
+        owner_uid: Option<u16>,
+    ) -> (
+        bool,
+        substrate_fixed::types::I64F64,
+        core::cmp::Reverse<u16>,
+    ) {
+        use substrate_fixed::types::I64F64;
+        let Ok(uid) = Self::get_uid_for_net_and_hotkey(netuid, who) else {
+            return (false, I64F64::from(0), core::cmp::Reverse(u16::MAX));
+        };
+        if owner_uid != Some(uid) && !Self::get_validator_permit_for_uid(netuid, uid) {
+            return (false, I64F64::from(0), core::cmp::Reverse(uid));
+        }
+        let alpha =
+            I64F64::saturating_from_num(Self::get_inherited_for_hotkey_on_subnet(who, netuid));
+        let tao =
+            I64F64::saturating_from_num(Self::get_tao_inherited_for_hotkey_on_subnet(who, netuid));
+        let stake = alpha.saturating_add(
+            tao.saturating_mul(I64F64::saturating_from_num(Self::get_tao_weight())),
+        );
+        let eligible = stake > I64F64::from(0)
+            && (owner_uid == Some(uid) || fixed64_to_u64(stake) >= Self::get_stake_threshold());
+        (
+            eligible,
+            if eligible { stake } else { I64F64::from(0) },
+            core::cmp::Reverse(uid),
+        )
+    }
+
+    /// Keep one pending row per hotkey/mechanism and preempt lower-priority
+    /// rows under pressure. The current winning validator can always admit
+    /// one full row per mechanism: its combined payload is at most 32 KiB.
+    /// Stage every change before writing, so rejection leaves queues intact.
+    fn enqueue_null_timelock(
+        who: &T::AccountId,
+        netuid: NetUid,
+        mecid: MechId,
+        commit: BoundedVec<u8, ConstU32<MAX_CRV3_COMMIT_SIZE_BYTES>>,
+        block: u64,
+        epoch: u64,
+        reveal_round: u64,
+    ) -> DispatchResult {
+        Self::ensure_timelocked_commit_size(netuid, commit.len())?;
+        // Always probe all mechanism indices: this gives admission one fixed
+        // benchmarked envelope independent of the owner's current count.
+        let mut queues =
+            (0..usize::from(crate::subnets::mechanism::MAX_MECHANISM_COUNT_PER_SUBNET))
+                .map(|mechanism| {
+                    let index = Self::get_mechanism_storage_index(netuid, (mechanism as u8).into());
+                    (index, TimelockedWeightCommits::<T>::get(index, epoch))
+                })
+                .collect::<Vec<_>>();
+        let current = queues
+            .get_mut(usize::from(u8::from(mecid)))
+            .ok_or(Error::<T>::MechanismDoesNotExist)?;
+        current.1.retain(|(account, ..)| account != who);
+        current
+            .1
+            .push_back((who.clone(), block, commit, reveal_round));
+        let mut bytes = queues
+            .iter()
+            .flat_map(|(_, q)| q.iter())
+            .fold(0usize, |sum, (_, _, ciphertext, _)| {
+                sum.saturating_add(ciphertext.len())
+            });
+        let mut entries = queues
+            .iter()
+            .fold(0usize, |sum, (_, q)| sum.saturating_add(q.len()));
+        let mut evicted = BTreeSet::new();
+        if bytes > NULL_COMMIT_QUEUE_BYTES || entries > NULL_COMMIT_QUEUE_COUNT {
+            let owner_uid = Self::get_owner_uid(netuid);
+            let incoming = Self::null_commit_priority(netuid, who, owner_uid);
+            let mut priorities = sp_std::collections::btree_map::BTreeMap::new();
+            let mut candidates = Vec::new();
+            for (mechanism, (_, queue)) in queues.iter().enumerate() {
+                for (position, (account, _, ciphertext, _)) in queue.iter().enumerate() {
+                    if account == who {
+                        continue;
+                    }
+                    let priority = *priorities
+                        .entry(account.clone())
+                        .or_insert_with(|| Self::null_commit_priority(netuid, account, owner_uid));
+                    if priority < incoming {
+                        candidates.push((priority, mechanism, position, ciphertext.len()));
+                    }
+                }
+            }
+            candidates.sort_by_key(|entry| entry.0);
+            for (_, mechanism, position, len) in candidates {
+                if bytes <= NULL_COMMIT_QUEUE_BYTES && entries <= NULL_COMMIT_QUEUE_COUNT {
+                    break;
+                }
+                bytes = bytes.saturating_sub(len);
+                entries = entries.saturating_sub(1);
+                evicted.insert((mechanism, position));
+            }
+        }
+        ensure!(
+            bytes <= NULL_COMMIT_QUEUE_BYTES && entries <= NULL_COMMIT_QUEUE_COUNT,
+            Error::<T>::CommitQueueFull
+        );
+        for (mechanism, (index, mut queue)) in queues.into_iter().enumerate() {
+            let mut position = 0usize;
+            queue.retain(|_| {
+                let keep = !evicted.contains(&(mechanism, position));
+                position = position.saturating_add(1);
+                keep
+            });
+            // Avoid rewriting unchanged queues, including empty mechanisms.
+            if usize::from(u8::from(mecid)) == mechanism
+                || evicted.iter().any(|(m, _)| *m == mechanism)
+            {
+                if queue.is_empty() {
+                    TimelockedWeightCommits::<T>::remove(index, epoch);
+                } else {
+                    TimelockedWeightCommits::<T>::insert(index, epoch, queue);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The implementation for revealing committed weights.
@@ -399,9 +833,9 @@ impl<T: Config> Pallet<T> {
         version_key: u64,
     ) -> DispatchResult {
         Self::internal_reveal_weights(
-            origin,
             netuid,
             MechId::MAIN,
+            ensure_signed(origin)?,
             uids,
             values,
             salt,
@@ -418,13 +852,21 @@ impl<T: Config> Pallet<T> {
         salt: Vec<u16>,
         version_key: u64,
     ) -> DispatchResult {
-        Self::internal_reveal_weights(origin, netuid, mecid, uids, values, salt, version_key)
+        Self::internal_reveal_weights(
+            netuid,
+            mecid,
+            ensure_signed(origin)?,
+            uids,
+            values,
+            salt,
+            version_key,
+        )
     }
 
     fn internal_reveal_weights(
-        origin: OriginFor<T>,
         netuid: NetUid,
         mecid: MechId,
+        who: T::AccountId,
         uids: Vec<u16>,
         values: Vec<u16>,
         salt: Vec<u16>,
@@ -434,8 +876,8 @@ impl<T: Config> Pallet<T> {
         // Calculate netuid storage index
         let netuid_index = Self::get_mechanism_storage_index(netuid, mecid);
 
-        // --- 1. Check the caller's signature (hotkey).
-        let who = ensure_signed(origin.clone())?;
+        // Authentication has already established that `who` is the acting validator.
+        Self::ensure_null_weight_permit(netuid, &who)?;
 
         log::debug!("do_reveal_weights( hotkey:{who:?} netuid:{netuid:?})");
 
@@ -507,10 +949,10 @@ impl<T: Config> Pallet<T> {
                     }
 
                     // --- 12. Proceed to set the revealed weights.
-                    Self::do_set_mechanism_weights(
-                        origin,
+                    Self::internal_set_weights(
                         netuid,
                         mecid,
+                        who.clone(),
                         uids.clone(),
                         values.clone(),
                         version_key,
@@ -587,6 +1029,7 @@ impl<T: Config> Pallet<T> {
 
         // --- 2. Check the caller's signature (hotkey).
         let who = ensure_signed(origin.clone())?;
+        Self::ensure_null_weight_permit(netuid, &who)?;
 
         log::debug!("do_batch_reveal_weights( hotkey:{who:?} netuid:{netuid:?})");
 
@@ -709,9 +1152,9 @@ impl<T: Config> Pallet<T> {
     }
 
     fn internal_set_weights(
-        origin: OriginFor<T>,
         netuid: NetUid,
         mecid: MechId,
+        hotkey: T::AccountId,
         uids: Vec<u16>,
         values: Vec<u16>,
         version_key: u64,
@@ -719,8 +1162,8 @@ impl<T: Config> Pallet<T> {
         // Calculate subnet storage index
         let netuid_index = Self::get_mechanism_storage_index(netuid, mecid);
 
-        // --- 1. Check the caller's signature. This is the hotkey of a registered account.
-        let hotkey = ensure_signed(origin)?;
+        // Authentication has already established that `hotkey` is the acting validator.
+        Self::ensure_null_weight_permit(netuid, &hotkey)?;
         log::debug!(
             "do_set_weights( origin:{hotkey:?} netuid:{netuid:?}, uids:{uids:?}, values:{values:?})"
         );
@@ -743,7 +1186,11 @@ impl<T: Config> Pallet<T> {
             Error::<T>::UidsLengthExceedUidsInSubNet
         );
 
-        // --- 5. Check to see if the hotkey is registered to the passed network.
+        // --- 5. Null mechanisms share the existing full-row budget. Keep this
+        // before all per-entry validation so oversized reveals fail cleanly.
+        Self::ensure_null_weight_row_limit(netuid, uids.len())?;
+
+        // --- 6. Check to see if the hotkey is registered to the passed network.
         ensure!(
             Self::is_hotkey_registered_on_network(netuid, &hotkey),
             Error::<T>::HotKeyNotRegisteredInSubNet
@@ -793,13 +1240,24 @@ impl<T: Config> Pallet<T> {
         );
 
         // --- 14. Max-upscale the weights.
-        let max_upscaled_weights: Vec<u16> = vec_u16_max_upscale_to_u16(&values);
+        let max_upscaled_weights: Vec<u16> =
+            if Self::get_epoch_consensus(netuid) == EpochConsensus::Null {
+                values
+            } else {
+                vec_u16_max_upscale_to_u16(&values)
+            };
 
         // --- 15. Ensure the weights are max weight limited
-        ensure!(
-            Self::max_weight_limited(netuid, neuron_uid, &uids, &max_upscaled_weights),
-            Error::<T>::MaxWeightExceeded
-        );
+        let max_limited = if Self::get_epoch_consensus(netuid) == EpochConsensus::Null {
+            let sum: u64 = max_upscaled_weights.iter().map(|w| u64::from(*w)).sum();
+            let max = u64::from(max_upscaled_weights.iter().copied().max().unwrap_or(0));
+            Self::is_self_weight(neuron_uid, &uids, &max_upscaled_weights)
+                || max.saturating_mul(u64::from(u16::MAX))
+                    <= sum.saturating_mul(u64::from(Self::get_max_weight_limit(netuid)))
+        } else {
+            Self::max_weight_limited(netuid, neuron_uid, &uids, &max_upscaled_weights)
+        };
+        ensure!(max_limited, Error::<T>::MaxWeightExceeded);
 
         // --- 16. Zip weights for sinking to storage map.
         let mut zipped_weights: Vec<(u16, u16)> = vec![];
@@ -869,101 +1327,14 @@ impl<T: Config> Pallet<T> {
         values: Vec<u16>,
         version_key: u64,
     ) -> dispatch::DispatchResult {
-        Self::internal_set_weights(origin, netuid, MechId::MAIN, uids, values, version_key)
-    }
-
-    /// Sets a root validator's basket distribution vector `w` on the root subnet (netuid 0).
-    ///
-    /// Unlike normal subnet weights, the `dests` here are interpreted as *subnet netuids* and the
-    /// values as the proportion of the validator's root dividends to deploy into each subnet's
-    /// alpha basket. Stored under `Weights[NetUidStorageIndex::ROOT][uid]` and consumed by
-    /// `distribute_root_alpha_to_basket` during emission.
-    pub fn do_set_root_weights(
-        origin: OriginFor<T>,
-        dests: Vec<u16>,
-        values: Vec<u16>,
-    ) -> dispatch::DispatchResult {
-        // --- 1. Signed by the root validator hotkey.
-        let hotkey = ensure_signed(origin)?;
-        log::debug!("do_set_root_weights( hotkey:{hotkey:?}, dests:{dests:?}, values:{values:?} )");
-
-        // --- 2. Lengths match.
-        ensure!(
-            Self::uids_match_values(&dests, &values),
-            Error::<T>::WeightVecNotEqualSize
-        );
-
-        // --- 3. Cap vector length before any further O(n) work. Every destination is a netuid,
-        // so the vector cannot exceed the number of existing networks. Without this, a huge
-        // unique-uid payload could burn CPU (and many storage reads) before validity fails.
-        // Bound by the NetworksAdded set (not TotalNetworks) so the cap matches what the
-        // validity loop below will accept.
-        let available = Self::get_all_subnet_netuids().len();
-        ensure!(
-            dests.len() <= available,
-            Error::<T>::UidsLengthExceedUidsInSubNet
-        );
-
-        // --- 4. Caller must be a registered root validator.
-        ensure!(
-            Self::is_hotkey_registered_on_network(NetUid::ROOT, &hotkey),
-            Error::<T>::HotKeyNotRegisteredInSubNet
-        );
-
-        // --- 5. Must hold enough stake to set weights.
-        ensure!(
-            Self::check_weights_min_stake(&hotkey, NetUid::ROOT),
-            Error::<T>::NotEnoughStakeToSetWeights
-        );
-
-        // --- 6. Rate limit on the root weights index.
-        let neuron_uid = Self::get_uid_for_net_and_hotkey(NetUid::ROOT, &hotkey)?;
-        let current_block: u64 = Self::get_current_block_as_u64();
-        ensure!(
-            Self::check_rate_limit(NetUidStorageIndex::ROOT, neuron_uid, current_block),
-            Error::<T>::SettingWeightsTooFast
-        );
-
-        // --- 7. No duplicate destination subnets.
-        ensure!(!Self::has_duplicate_uids(&dests), Error::<T>::DuplicateUids);
-
-        // --- 8. Every destination must be root (uid 0) or an existing subnet. Root is a valid
-        // basket destination: that weight slice is held as root stake (TAO) instead of being
-        // deployed into a subnet, letting a validator opt out of subnet exposure. This must mirror
-        // the consumer filter in `distribute_root_alpha_to_basket`.
-        for dest in dests.iter() {
-            let dest_netuid = NetUid::from(*dest);
-            ensure!(
-                dest_netuid.is_root() || Self::if_subnet_exist(dest_netuid),
-                Error::<T>::UidVecContainInvalidOne
-            );
-        }
-
-        // --- 8.5 At least MIN_ROOT_BASKET_WEIGHTS positive entries (softened when fewer
-        // destinations exist than the floor — e.g. young chains / unit tests).
-        let nonzero = values.iter().filter(|w| **w > 0).count();
-        let required = (crate::MIN_ROOT_BASKET_WEIGHTS as usize).min(available);
-        ensure!(nonzero >= required, Error::<T>::WeightVecLengthIsLow);
-
-        // --- 9. Max-upscale the weights.
-        let max_upscaled_weights: Vec<u16> = vec_u16_max_upscale_to_u16(&values);
-
-        // --- 10. Zip and store under the root weights index (reusing the root weights plumbing).
-        let zipped_weights: Vec<(u16, u16)> = dests
-            .iter()
-            .copied()
-            .zip(max_upscaled_weights.iter().copied())
-            .collect();
-        Weights::<T>::insert(NetUidStorageIndex::ROOT, neuron_uid, zipped_weights);
-
-        // --- 11. Record activity for the rate limit.
-        Self::set_last_update_for_uid(NetUidStorageIndex::ROOT, neuron_uid, current_block);
-
-        // --- 12. Emit event.
-        log::debug!("RootWeightsSet( uid:{neuron_uid:?} )");
-        Self::deposit_event(Event::RootWeightsSet(neuron_uid));
-
-        Ok(())
+        Self::internal_set_weights(
+            netuid,
+            MechId::MAIN,
+            ensure_signed(origin)?,
+            uids,
+            values,
+            version_key,
+        )
     }
 
     /// The implementation for the extrinsic set_weights.
@@ -1015,12 +1386,21 @@ impl<T: Config> Pallet<T> {
         values: Vec<u16>,
         version_key: u64,
     ) -> dispatch::DispatchResult {
-        Self::internal_set_weights(origin, netuid, mecid, uids, values, version_key)
+        Self::internal_set_weights(
+            netuid,
+            mecid,
+            ensure_signed(origin)?,
+            uids,
+            values,
+            version_key,
+        )
     }
 
     /// The implementation for the extrinsic batch_set_weights.
     ///
-    /// This call runs a batch of set weights calls, continuing on errors.
+    /// This call runs a batch of set weights calls. Transaction-pool and dispatch guards
+    /// validate every item's preconditions and rate limits up front; remaining dispatch errors
+    /// emit `BatchWeightItemFailed` and continue.
     ///
     /// # Arguments
     /// * `origin`: The signature of the calling hotkey.
@@ -1168,27 +1548,28 @@ impl<T: Config> Pallet<T> {
         false
     }
 
+    pub(crate) fn has_set_weights_permit(netuid: NetUid, uid: u16, is_self_weight: bool) -> bool {
+        if Self::get_epoch_consensus(netuid) == EpochConsensus::Null {
+            return Self::get_validator_permit_for_uid(netuid, uid);
+        }
+        is_self_weight
+            || Self::get_owner_uid(netuid) == Some(uid)
+            || Self::get_validator_permit_for_uid(netuid, uid)
+    }
+
     /// Returns True if setting self-weight or has validator permit.
     pub fn check_validator_permit(netuid: NetUid, uid: u16, uids: &[u16], weights: &[u16]) -> bool {
-        // Check self weight. Allowed to set single value for self weight.
-        if Self::is_self_weight(uid, uids, weights) {
-            return true;
-        }
-
-        // Allow the subnet owner hotkey to act as a validator regardless of permit state.
-        if let Some(owner_uid) = Self::get_owner_uid(netuid)
-            && owner_uid == uid
-        {
-            return true;
-        }
-
-        // Check if uid has validator permit.
-        Self::get_validator_permit_for_uid(netuid, uid)
+        Self::has_set_weights_permit(netuid, uid, Self::is_self_weight(uid, uids, weights))
     }
     /// Returns True if the uids and weights are have a valid length for uid on network.
     pub fn check_length(netuid: NetUid, uid: u16, uids: &[u16], weights: &[u16]) -> bool {
         let subnet_n: usize = Self::get_subnetwork_n(netuid) as usize;
-        let min_allowed_length: usize = Self::get_min_allowed_weights(netuid) as usize;
+        let mut min_allowed_length: usize = Self::get_min_allowed_weights(netuid) as usize;
+        // Preserve a feasible minimum when a Null mechanism-count change reduces the row cap.
+        if Self::get_epoch_consensus(netuid) == EpochConsensus::Null {
+            min_allowed_length =
+                min_allowed_length.min(usize::from(Self::max_null_weights_per_row(netuid)));
+        }
         let min_allowed: usize = {
             if subnet_n < min_allowed_length {
                 subnet_n

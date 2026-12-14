@@ -36,6 +36,17 @@ fn get_max_price() -> U64F64 {
 mod dispatchables {
     use super::*;
 
+    /// Commits prior state so the overlay contains only writes performed by `f`.
+    /// Same-value writes remain visible, unlike comparisons based on the storage root.
+    fn written_keys(ext: &mut sp_io::TestExternalities, f: impl FnOnce()) -> Vec<Vec<u8>> {
+        ext.commit_all().unwrap();
+        ext.execute_with(f);
+        ext.overlayed_changes()
+            .changes()
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
     #[test]
     fn test_set_fee_rate() {
         new_test_ext().execute_with(|| {
@@ -182,6 +193,7 @@ mod dispatchables {
                 BalancerAlphaReservoir::<Test>::get(netuid),
                 AlphaBalance::ZERO
             );
+            assert!(!BalancerAlphaReservoir::<Test>::contains_key(netuid));
         });
     }
 
@@ -204,6 +216,7 @@ mod dispatchables {
             assert_eq!(price_active_tao, TaoBalance::from(1_000_u64));
             assert_eq!(price_active_alpha, AlphaBalance::ZERO);
             assert_eq!(BalancerTaoReservoir::<Test>::get(netuid), TaoBalance::ZERO);
+            assert!(!BalancerTaoReservoir::<Test>::contains_key(netuid));
             assert_eq!(
                 BalancerAlphaReservoir::<Test>::get(netuid),
                 AlphaBalance::from(200_000_u64)
@@ -246,6 +259,8 @@ mod dispatchables {
                 BalancerAlphaReservoir::<Test>::get(netuid),
                 AlphaBalance::ZERO
             );
+            assert!(!BalancerTaoReservoir::<Test>::contains_key(netuid));
+            assert!(!BalancerAlphaReservoir::<Test>::contains_key(netuid));
         });
     }
 
@@ -271,7 +286,130 @@ mod dispatchables {
                 BalancerAlphaReservoir::<Test>::get(netuid),
                 AlphaBalance::ZERO
             );
+            assert!(!BalancerTaoReservoir::<Test>::contains_key(netuid));
+            assert!(!BalancerAlphaReservoir::<Test>::contains_key(netuid));
         });
+    }
+
+    #[test]
+    fn test_adjust_protocol_liquidity_skips_unchanged_storage_writes() {
+        let netuid = NetUid::from(1);
+        let balancer_key = SwapBalancer::<Test>::hashed_key_for(netuid);
+        let tao_key = BalancerTaoReservoir::<Test>::hashed_key_for(netuid);
+        let alpha_key = BalancerAlphaReservoir::<Test>::hashed_key_for(netuid);
+        let mut ext = new_test_ext();
+
+        ext.execute_with(|| {
+            TaoReserve::set_mock_reserve(netuid, TaoBalance::from(1_000_000_u64));
+            AlphaReserve::set_mock_reserve(netuid, AlphaBalance::from(1_000_000_u64));
+            SwapBalancer::<Test>::insert(netuid, Balancer::default());
+        });
+
+        // A zero injection leaves an existing balancer unchanged and both reservoirs absent.
+        let written = written_keys(&mut ext, || {
+            assert_eq!(
+                Swap::adjust_protocol_liquidity(netuid, TaoBalance::ZERO, AlphaBalance::ZERO),
+                (TaoBalance::ZERO, AlphaBalance::ZERO)
+            );
+        });
+        assert!(!written.contains(&balancer_key));
+        assert!(!written.contains(&tao_key));
+        assert!(!written.contains(&alpha_key));
+
+        // A deferred TAO balance that remains deferred is not written back either.
+        ext.execute_with(|| {
+            TaoReserve::set_mock_reserve(netuid, TaoBalance::from(1_000_u64));
+            AlphaReserve::set_mock_reserve(netuid, AlphaBalance::from(1_000_u64));
+            BalancerTaoReservoir::<Test>::insert(netuid, TaoBalance::from(200_000_u64));
+        });
+        let written = written_keys(&mut ext, || {
+            assert_eq!(
+                Swap::adjust_protocol_liquidity(netuid, TaoBalance::ZERO, AlphaBalance::ZERO),
+                (TaoBalance::ZERO, AlphaBalance::ZERO)
+            );
+        });
+        assert!(!written.contains(&balancer_key));
+        assert!(!written.contains(&tao_key));
+        assert!(!written.contains(&alpha_key));
+    }
+
+    #[test]
+    fn test_adjust_protocol_liquidity_writes_only_changed_storage() {
+        let netuid = NetUid::from(1);
+        let balancer_key = SwapBalancer::<Test>::hashed_key_for(netuid);
+        let tao_key = BalancerTaoReservoir::<Test>::hashed_key_for(netuid);
+        let alpha_key = BalancerAlphaReservoir::<Test>::hashed_key_for(netuid);
+        let mut ext = new_test_ext();
+
+        ext.execute_with(|| {
+            TaoReserve::set_mock_reserve(netuid, TaoBalance::from(1_000_000_u64));
+            AlphaReserve::set_mock_reserve(netuid, AlphaBalance::from(1_000_000_u64));
+            SwapBalancer::<Test>::insert(netuid, Balancer::default());
+        });
+
+        // A one-sided injection updates the balancer but does not touch absent reservoirs.
+        let written = written_keys(&mut ext, || {
+            assert_eq!(
+                Swap::adjust_protocol_liquidity(
+                    netuid,
+                    TaoBalance::from(100_u64),
+                    AlphaBalance::ZERO
+                ),
+                (TaoBalance::from(100_u64), AlphaBalance::ZERO)
+            );
+        });
+        assert!(written.contains(&balancer_key));
+        assert!(!written.contains(&tao_key));
+        assert!(!written.contains(&alpha_key));
+
+        // Existing reservoirs are removed when they become price-active.
+        ext.execute_with(|| {
+            TaoReserve::set_mock_reserve(netuid, TaoBalance::from(1_000_100_u64));
+            BalancerTaoReservoir::<Test>::insert(netuid, TaoBalance::from(100_u64));
+            BalancerAlphaReservoir::<Test>::insert(netuid, AlphaBalance::from(100_u64));
+        });
+        let written = written_keys(&mut ext, || {
+            let (active_tao, active_alpha) =
+                Swap::adjust_protocol_liquidity(netuid, TaoBalance::ZERO, AlphaBalance::ZERO);
+            assert_eq!(active_tao, TaoBalance::from(100_u64));
+            assert_eq!(active_alpha, AlphaBalance::from(100_u64));
+        });
+        assert!(written.contains(&tao_key));
+        assert!(written.contains(&alpha_key));
+
+        // Explicit zero rows are still removed, preserving the old storage representation.
+        ext.execute_with(|| {
+            TaoReserve::set_mock_reserve(netuid, TaoBalance::from(1_000_200_u64));
+            AlphaReserve::set_mock_reserve(netuid, AlphaBalance::from(1_000_100_u64));
+            BalancerTaoReservoir::<Test>::insert(netuid, TaoBalance::ZERO);
+            BalancerAlphaReservoir::<Test>::insert(netuid, AlphaBalance::ZERO);
+        });
+        let written = written_keys(&mut ext, || {
+            Swap::adjust_protocol_liquidity(netuid, TaoBalance::ZERO, AlphaBalance::ZERO);
+            assert!(!BalancerTaoReservoir::<Test>::contains_key(netuid));
+            assert!(!BalancerAlphaReservoir::<Test>::contains_key(netuid));
+        });
+        assert!(written.contains(&tao_key));
+        assert!(written.contains(&alpha_key));
+    }
+
+    #[test]
+    fn test_adjust_protocol_liquidity_materializes_absent_default_balancer() {
+        let netuid = NetUid::from(1);
+        let balancer_key = SwapBalancer::<Test>::hashed_key_for(netuid);
+        let mut ext = new_test_ext();
+
+        ext.execute_with(|| {
+            TaoReserve::set_mock_reserve(netuid, TaoBalance::from(1_000_000_u64));
+            AlphaReserve::set_mock_reserve(netuid, AlphaBalance::from(1_000_000_u64));
+            SwapBalancer::<Test>::remove(netuid);
+        });
+
+        let written = written_keys(&mut ext, || {
+            Swap::adjust_protocol_liquidity(netuid, TaoBalance::ZERO, AlphaBalance::ZERO);
+            assert!(SwapBalancer::<Test>::contains_key(netuid));
+        });
+        assert!(written.contains(&balancer_key));
     }
 
     /// This test case verifies that small gradual injections (like emissions in every block)
@@ -1067,5 +1205,215 @@ fn test_migrate_swapv3_to_balancer_falls_back_to_default_when_price_init_fails()
             Perquintill::from_rational(1_u64, 2_u64)
         );
         assert!(HasMigrationRun::<Test>::get(&migration_name));
+    });
+}
+
+#[test]
+fn test_swap_storage_cleanup_is_wired_and_cleanup_only() {
+    use frame_support::traits::Hooks;
+    use sp_io::hashing::twox_128;
+
+    new_test_ext().execute_with(|| {
+        let legacy_items = [
+            "AlphaSqrtPrice",
+            "CurrentTick",
+            "EnabledUserLiquidity",
+            "FeeGlobalTao",
+            "FeeGlobalAlpha",
+            "LastPositionId",
+            "ScrapReservoirTao",
+            "ScrapReservoirAlpha",
+            "Ticks",
+            "TickIndexBitmapWords",
+            "SwapV3Initialized",
+            "CurrentLiquidity",
+            "Positions",
+        ];
+        let legacy_keys: sp_std::vec::Vec<_> = legacy_items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let mut key = [twox_128(b"Swap"), twox_128(item.as_bytes())].concat();
+                key.push(index as u8);
+                sp_io::storage::set(&key, &[1]);
+                key
+            })
+            .collect();
+
+        let zero_netuid = NetUid::from(1);
+        let pending_netuid = NetUid::from(2);
+        BalancerTaoReservoir::<Test>::insert(zero_netuid, TaoBalance::ZERO);
+        BalancerAlphaReservoir::<Test>::insert(zero_netuid, AlphaBalance::ZERO);
+        BalancerTaoReservoir::<Test>::insert(pending_netuid, TaoBalance::from(10));
+        BalancerAlphaReservoir::<Test>::insert(pending_netuid, AlphaBalance::from(20));
+
+        <Pallet<Test> as Hooks<u64>>::on_runtime_upgrade();
+        for (item, key) in legacy_items.iter().zip(legacy_keys) {
+            assert!(
+                sp_io::storage::get(&key).is_none(),
+                "legacy prefix {item} was not cleared"
+            );
+        }
+        assert!(!BalancerTaoReservoir::<Test>::contains_key(zero_netuid));
+        assert!(!BalancerAlphaReservoir::<Test>::contains_key(zero_netuid));
+        assert_eq!(
+            BalancerTaoReservoir::<Test>::get(pending_netuid),
+            TaoBalance::from(10)
+        );
+        assert_eq!(
+            BalancerAlphaReservoir::<Test>::get(pending_netuid),
+            AlphaBalance::from(20)
+        );
+
+        let migration_name = BoundedVec::truncate_from(b"migrate_swap_storage_cleanup_v2".to_vec());
+        assert!(HasMigrationRun::<Test>::get(migration_name));
+    });
+}
+
+// PROTECTED_REGRESSION: a fixed-point underflow on a skewed pool must not fill a buy above its limit price; changes require explicit human approval.
+#[test]
+fn test_skewed_buy_underflow_does_not_bypass_limit_price() {
+    new_test_ext().execute_with(|| {
+        let netuid = NetUid::from(1);
+        let tao_reserve = 100_000_000_000_u64;
+        let alpha_reserve = 100_000_000_000_u64;
+        TaoReserve::set_mock_reserve(netuid, TaoBalance::from(tao_reserve));
+        AlphaReserve::set_mock_reserve(netuid, AlphaBalance::from(alpha_reserve));
+
+        // w2 = 0.95, w1 = 0.05 -> w2 / w1 = 19; 10x input underflows exp_quote_base to 0.
+        let skewed = Balancer::new(Perquintill::from_rational(95u128, 100u128)).unwrap();
+        assert_eq!(
+            skewed.exp_quote_base(tao_reserve, tao_reserve * 10),
+            U64F64::from_num(0)
+        );
+        SwapBalancer::<Test>::insert(netuid, skewed.clone());
+        PalSwapInitialized::<Test>::insert(netuid, true);
+
+        let spot = Pallet::<Test>::current_price(netuid);
+        let limit_price = spot * U64F64::from_num(2);
+        let res = Pallet::<Test>::do_swap(
+            netuid,
+            GetAlphaForTao::with_amount(tao_reserve * 1_000),
+            limit_price,
+            false,
+            false,
+        )
+        .unwrap();
+
+        let expected_net = skewed.calculate_quote_delta_in(spot, limit_price, tao_reserve);
+        assert_abs_diff_eq!(res.amount_paid_in.to_u64(), expected_net, epsilon = 2);
+        assert!(res.amount_paid_in.to_u64() + res.fee_paid.to_u64() < tao_reserve);
+        assert!(alpha_reserve - res.amount_paid_out.to_u64() >= MinimumReserves::get().get());
+        let post_price = skewed.calculate_price(
+            alpha_reserve - res.amount_paid_out.to_u64(),
+            tao_reserve + res.amount_paid_in.to_u64(),
+        );
+        assert!(post_price <= limit_price + U64F64::from_num(0.001));
+    });
+}
+
+// PROTECTED_REGRESSION: a swap must never drain a reserve to zero and disable the pool; changes require explicit human approval.
+#[test]
+fn test_swap_prevents_zero_reserve_and_rolls_back_on_error() {
+    new_test_ext().execute_with(|| {
+        let netuid = NetUid::from(1);
+        let min_res = MinimumReserves::get().get();
+
+        // Skewed buy and sell whose exp_scaled underflows to 0 round output down to reserve - 1
+        // so reserves never reach 0 and 1000x limit-probe calls succeed on skewed pools too.
+        for (is_buy, quote_pct) in [(true, 95u128), (false, 5u128)] {
+            let reserve = 100_000_000_000_u64;
+            TaoReserve::set_mock_reserve(netuid, TaoBalance::from(reserve));
+            AlphaReserve::set_mock_reserve(netuid, AlphaBalance::from(reserve));
+            SwapBalancer::<Test>::insert(
+                netuid,
+                Balancer::new(Perquintill::from_rational(quote_pct, 100u128)).unwrap(),
+            );
+            PalSwapInitialized::<Test>::insert(netuid, true);
+
+            for simulate in [false, true] {
+                if is_buy {
+                    let res = Pallet::<Test>::do_swap(
+                        netuid,
+                        GetAlphaForTao::with_amount(reserve * 1_000),
+                        U64F64::from_bits(u128::MAX),
+                        false,
+                        simulate,
+                    )
+                    .unwrap();
+                    assert_eq!(res.amount_paid_out.to_u64(), reserve - 1);
+                } else {
+                    let res = Pallet::<Test>::do_swap(
+                        netuid,
+                        GetTaoForAlpha::with_amount(reserve * 1_000),
+                        U64F64::from_num(0),
+                        false,
+                        simulate,
+                    )
+                    .unwrap();
+                    assert_eq!(res.amount_paid_out.to_u64(), reserve - 1);
+                }
+            }
+        }
+
+        // Balanced 50/50 1000x probe (as used by get_max_amount_add/remove) leaves >= 1 and succeeds.
+        TaoReserve::set_mock_reserve(netuid, TaoBalance::from(500_000_000_u64));
+        AlphaReserve::set_mock_reserve(netuid, AlphaBalance::from(500_000_000_u64));
+        SwapBalancer::<Test>::insert(netuid, Balancer::default());
+        let probe = Pallet::<Test>::do_swap(
+            netuid,
+            GetTaoForAlpha::with_amount(500_000_000_u64 * 1_000),
+            U64F64::from_num(0),
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(500_000_000_u64 - probe.amount_paid_out.to_u64() >= 1);
+
+        // Zero-input swap on a zero-input-reserve pool returns (0, 0, 0).
+        assert_eq!(
+            Balancer::default().exp_base_quote(0, 0),
+            U64F64::from_num(1)
+        );
+        assert_eq!(
+            Balancer::default().exp_quote_base(0, 0),
+            U64F64::from_num(1)
+        );
+        TaoReserve::set_mock_reserve(netuid, TaoBalance::ZERO);
+        AlphaReserve::set_mock_reserve(netuid, AlphaBalance::from(min_res * 10));
+        let zero_in = Pallet::<Test>::do_swap(
+            netuid,
+            GetAlphaForTao::with_amount(0u64),
+            U64F64::from_bits(u128::MAX),
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                zero_in.amount_paid_in,
+                zero_in.amount_paid_out,
+                zero_in.fee_paid
+            ),
+            (TaoBalance::ZERO, AlphaBalance::ZERO, TaoBalance::ZERO)
+        );
+
+        // Failing swap on an uninitialized pool rolls back PalSwapInitialized and SwapBalancer.
+        let fresh = NetUid::from(99);
+        TaoReserve::set_mock_reserve(fresh, TaoBalance::from(1_000_u64));
+        AlphaReserve::set_mock_reserve(fresh, AlphaBalance::from(1_000_u64));
+        assert!(!PalSwapInitialized::<Test>::contains_key(fresh));
+        assert_noop!(
+            Pallet::<Test>::do_swap(
+                fresh,
+                GetAlphaForTao::with_amount(100_u64),
+                U64F64::from_num(0),
+                false,
+                false,
+            ),
+            Error::<Test>::PriceLimitExceeded
+        );
+        assert!(!PalSwapInitialized::<Test>::contains_key(fresh));
+        assert!(!SwapBalancer::<Test>::contains_key(fresh));
     });
 }

@@ -3,11 +3,30 @@
 from __future__ import annotations
 
 DESCRIPTIONS: dict[str, str] = {
+    "AccountRejectsStakingHotkeyGrowth": (
+        "The receiving coldkey opted out of staking-list growth caused by other accounts. "
+        "Transfer onto a hotkey the receiver already lists or owns, or have the receiver "
+        "voluntarily establish the destination through its own staking action. Contracts "
+        "can check getRejectStakingHotkeyGrowth before transferring to avoid a refused "
+        "precompile call."
+    ),
+    "HotkeyStillInUse": (
+        "Something still refers to the hotkey: stake, a registration, children, take, a root "
+        "fund or claim, an auto-stake route, swap lineage, voting power, a lease payout, a "
+        "gamma deposit, a service, collateral or a lock. Clear it before releasing the hotkey."
+    ),
+    "HotkeyOwnerPolicyViolation": (
+        "This ownership change would weaken a protected hotkey's authorization. "
+        "Use a coldkey account with a compatible authorization policy before registering, "
+        "associating or moving ownership of the hotkey."
+    ),
     "AccountRejectsLockedAlpha": (
         "Locked alpha was being transferred to a coldkey whose `AccountFlags` do not have the "
-        "accept-locked-alpha bit set, e.g. during a lock transfer or coldkey swap of locks. "
-        "Check the destination coldkey's `AccountFlags` storage and have the recipient opt in "
-        "to receiving locked alpha before retrying."
+        "accept-locked-alpha bit set, e.g. during a lock transfer, or a coldkey swap would merge "
+        "a lock into a destination whose `DecayingLock` mode on that subnet differs from the "
+        "source's. For a transfer, have the "
+        "recipient opt in to receiving locked alpha; for a swap, pick a destination without a "
+        "conflicting lock mode. Then retry."
     ),
     "ActiveLockExists": (
         "The destination coldkey already holds a lock with nonzero locked mass on that subnet, "
@@ -23,7 +42,7 @@ DESCRIPTIONS: dict[str, str] = {
     "ActivityCutoffTooLow": (
         "An admin tried to set the subnet's activity cutoff below the chain-wide minimum. "
         "Compare the requested value against the `MinActivityCutoff` storage item and current "
-        "`activity_cutoff` in `btcli sudo get --netuid <n>`."
+        "`activity_cutoff` in `btcli hparams get --netuid <n>`."
     ),
     "AddStakeBurnRateLimitExceeded": (
         "The add-stake-and-burn operation was submitted again before its per-key rate-limit "
@@ -54,15 +73,17 @@ DESCRIPTIONS: dict[str, str] = {
     ),
     "AmountTooLow": (
         "A stake, unstake, move or swap amount was zero or its TAO equivalent fell below the "
-        "minimum stake threshold after fees and slippage. Compare the amount against the "
-        "`DefaultMinStake` storage item and the subnet's alpha price before retrying with a "
-        "larger amount."
+        "minimum stake threshold after fees and slippage, a gamma mint or transfer came to less "
+        "than 0.1 gamma, a gamma spend took less than 0.1 gamma without emptying the deposit, or "
+        "a gamma move, deposit, withdrawal or transfer took or left less than 0.1 gamma without "
+        "emptying its source, or a gamma daily spend cap was between 0 and 0.1 gamma. Compare "
+        "the amount against the `DefaultMinStake` storage item and the subnet's alpha price before "
+        "retrying with a larger amount."
     ),
     "AnnouncedColdkeyHashDoesNotMatch": (
-        "The `new_coldkey` passed to `swap_coldkey_announced` (`btcli wallet swap-coldkey`) "
-        "hashes to a different value than the hash committed in the earlier "
-        "`announce_coldkey_swap` (`btcli wallet announce-coldkey-swap`). Use the same new "
-        "coldkey you announced; check status with `btcli wallet swap-check`."
+        "The `new_coldkey` passed to `swap_coldkey_announced` (`btcli tx swap-coldkey-announced`) "
+        "hashes to a different value than the hash committed in the earlier announcement. Use "
+        "the same new coldkey you announced; check status with `btcli wallet swap-check`."
     ),
     "AutoEpochAlreadyImminent": (
         "`trigger_epoch` was called when the next automatic epoch is closer than the "
@@ -74,15 +95,96 @@ DESCRIPTIONS: dict[str, str] = {
         "due to insufficient funds, the existential deposit, or frozen/reserved balance. Check "
         "the coldkey's balance with `btcli wallet balance` and reduce the amount or top up."
     ),
+    "BasketDepositPending": (
+        "A queued root-dividend deposit on this validator could not be settled yet, so an "
+        "operation that changes the claimant base or basket was refused. Wait for the "
+        "block queue processor to settle the dividend, then retry. Settlement also requires "
+        "the affected basket prices to be within their fast-EMA band; user calls cannot "
+        "force a dividend mint between pool swaps."
+    ),
     "BasketHasNoWeights": (
-        "`stake_into_basket` (or a related basket deposit) was called against a validator "
-        "whose root weight vector filters to no usable destinations. Have the validator set "
-        "root weights with `btcli weights set-root` (or `set_root_weights`) before depositing."
+        "Retired on current runtimes: a basket deposit into a fund with no holdings is held "
+        "as the fund's root (TAO cash) slot instead of erroring, and root weight vectors no "
+        "longer exist. Seeing this error means the chain is running an older runtime."
     ),
     "BeneficiaryDoesNotOwnHotkey": (
         "When ending a subnet lease, the hotkey passed for the ownership handover is not owned "
         "by the lease's beneficiary coldkey. Check the `Owner` storage for that hotkey and pass "
         "a hotkey the beneficiary coldkey actually owns."
+    ),
+    "RootClaimTooHeavy": (
+        "A root claim would process more than its admission envelope. A coldkey-wide claim "
+        "admits 256 units: only root-relevant validator hotkeys and their stored basket rows "
+        "count as claim work; classifying the staking-hotkey relationship vector is separately "
+        "capped at 256, and the queued dividend credits the claim would flush first are capped "
+        "at 512 across all validators claimed. Unrelated subnet stakes are not multiplied by "
+        "the total network count. A single-validator claim admits 258 units: the validator, "
+        "its stored basket rows, and one for each queued dividend credit on a subnet the fund "
+        "does not hold. A runtime before 495 admits 130 units and does not count queued "
+        "credits. A single-validator claim also fails with this error when a "
+        "`swap_basket` buy or a hotkey swap gave the same fund a new row earlier in the same "
+        "transaction; send the claim in a later transaction. Split a coldkey-wide claim by "
+        "validator where that fits, and investigate or consolidate an individually oversized "
+        "basket."
+    ),
+    "RootWeightCapExceeded": (
+        "Retired (kept for SCALE index stability on the 463 testnet/devnet runtime): one "
+        "destination in a `set_root_weights` vector exceeded `RootWeightsCap`. That call is "
+        "gone; the live guard is `BasketConcentrationCapExceeded` on `swap_basket`."
+    ),
+    "BasketLiquidityCapExceeded": (
+        "The trade would leave the fund holding more of the destination subnet than "
+        "`BasketLiquidityCap` allows as a share of that subnet's alpha reserve "
+        "(u16-normalized, default 10%). This bounds the fund's exposure to any one pool's "
+        "liquidity. Trade a smaller amount, or pick a deeper pool; query `validator_basket` "
+        "for the current holding and `subnet` for the pool's alpha reserve."
+    ),
+    "BasketMinOutNotMet": (
+        "The `swap_basket` buy leg credited less than the `min_amount_out` floor you set "
+        "(destination alpha, or TAO when the destination is netuid 0), so the whole trade "
+        "rolled back; nothing moved. The pool moved between your quote and execution, or "
+        "the floor was set above what the trade could ever yield. Re-quote and retry, or "
+        "widen `--max-slippage` (btcli) / lower `min_amount_out` (SDK). A floor of 0 "
+        "disables this check; the configured protocol band still applies."
+    ),
+    "BasketSwapBatchEmpty": (
+        "`swap_basket_many` was submitted without any trade legs. Include at least one "
+        "origin/destination/amount leg; one call accepts at most 128 legs."
+    ),
+    "BasketSameSubnet": (
+        "`swap_basket` was called with the same origin and destination netuid. A basket "
+        "trade sells one holding to buy another; pick two different subnets (netuid 0 is "
+        "the fund's TAO cash slot)."
+    ),
+    "BasketSellAllowanceExceeded": (
+        "`swap_basket` tried to sell more of a subnet's alpha than this fund's remaining "
+        "inflation-matched sell allowance. Each fund banks unlock while it holds live "
+        "alpha as pool-side inflation (`SubnetTaoInEmission + SubnetExcessTao`) accrues "
+        "into the per-subnet sell-rate index; new holdings do not receive past inflation, "
+        "and sells spend the banked allowance. Sell a smaller amount, or wait for more "
+        "inflation TAO to accrue. Staker `claim_root` claims are not blocked by this "
+        "allowance (they still debit realized TAO from it, saturating at 0); subnet "
+        "dissolution is exempt."
+    ),
+    "BasketTradingDisabled": (
+        "`swap_basket` is switched off network-wide (`BasketTradingEnabled` is false). "
+        "Governance opens it with `AdminUtils.sudo_set_basket_trading_enabled`. Deposits, "
+        "claims, and dividend deployment are unaffected."
+    ),
+    "BasketTradingFrozen": (
+        "Governance froze basket trading for this validator hotkey "
+        "(`BasketTradingFrozen[hotkey]`), typically after a suspected key compromise. The "
+        "fund still accepts deposits and pays claims; only `swap_basket` is refused until "
+        "`AdminUtils.sudo_set_basket_trading_frozen(hotkey, false)`."
+    ),
+    "BasketTurnoverBudgetExceeded": (
+        "The trade would push more TAO through the fund than its turnover bucket holds. "
+        "The bucket's capacity is `BasketDailyTurnoverCap` (u16-normalized share of fund "
+        "NAV, default 10%); it refills continuously over `BasketTradeRefillBlocks` "
+        "(7200 by default) and each swap takes "
+        "the TAO through its middle out of it, so at most one capacity can be traded at "
+        "any instant. Query `basket_trading_status` for the remaining budget, the capacity, "
+        "and the refill rate; trade a smaller amount or wait for the bucket to refill."
     ),
     "BetaBasketSeedInProgress": (
         "The `migrate_seed_beta_basket_v2` seed has not completed (it normally finishes "
@@ -97,9 +199,9 @@ DESCRIPTIONS: dict[str, str] = {
         "whether the call was re-enabled in a newer runtime version."
     ),
     "CanNotSetRootNetworkWeights": (
-        "`set_weights` was called with netuid 0, the root network, where normal weight setting "
-        "is not allowed. Use a non-root `netuid` argument; root weights are handled by a "
-        "separate mechanism."
+        "`set_weights` was called with netuid 0, the root network, where weight setting is "
+        "not allowed: root validators do not set weights at all. Use a non-root `netuid` "
+        "argument."
     ),
     "CannotAffordLockCost": (
         "The coldkey's free balance cannot cover the current dynamic subnet-creation lock cost. "
@@ -123,9 +225,10 @@ DESCRIPTIONS: dict[str, str] = {
         "overlap."
     ),
     "ColdKeyAlreadyAssociated": (
-        "The destination coldkey of a coldkey swap already has staking hotkeys associated with "
-        "it, so it cannot receive the swapped identity. Check the `StakingHotkeys` storage for "
-        "the new coldkey and swap to a fresh, unused coldkey instead."
+        "Retired error: coldkey swaps into an already-used destination now merge assets into "
+        "that coldkey. Current runtimes never return this code; if you still see it, you are "
+        "on a pre-merge runtime — upgrade, or use a destination without staking hotkeys on "
+        "the older chain."
     ),
     "ColdkeyCollateralIncomplete": (
         "A coldkey swap could not fully migrate miner collateral: after migrating every "
@@ -144,15 +247,15 @@ DESCRIPTIONS: dict[str, str] = {
         "further dispute action is needed."
     ),
     "ColdkeySwapAnnounced": (
-        "The coldkey has a pending swap announcement, so all but a small allow-list of "
-        "extrinsics are blocked until the swap completes or is cleared. Check status with "
-        "`btcli wallet swap-check`, then finish with `btcli wallet swap-coldkey` or clear "
-        "via `btcli tx clear-coldkey-swap-announcement`."
+        "The coldkey has a pending swap announcement or a recovery lock, so most "
+        "extrinsics are blocked. Check status with `btcli wallet swap-check`. A recovery "
+        "lock without an announcement requires a root reset. A gamma transfer that would open a "
+        "deposit for such a coldkey fails the same way; send to its balance or an open deposit."
     ),
     "ColdkeySwapAnnouncementNotFound": (
         "`swap_coldkey_announced`, `dispute_coldkey_swap`, or `clear_coldkey_swap_announcement` "
-        "was called for a coldkey with no pending announcement. Announce first with "
-        "`btcli wallet announce-coldkey-swap` (`btcli wallet swap-check` shows status)."
+        "was called for a coldkey with no pending announcement. Use "
+        "`btcli wallet swap-check` to check the account's swap and recovery-lock status."
     ),
     "ColdkeySwapClearTooEarly": (
         "The swap announcement cannot be cleared until the reannouncement delay after the "
@@ -163,22 +266,33 @@ DESCRIPTIONS: dict[str, str] = {
     "ColdkeySwapDisputed": (
         "All extrinsics from this coldkey are blocked because its pending coldkey swap is under "
         "dispute. Check the `ColdkeySwapDisputes` storage for the coldkey; the dispute must be "
-        "resolved by root before the account can transact."
+        "resolved by root before the account can transact. A gamma transfer that would open a "
+        "deposit for such a coldkey fails the same way; send to its balance or an open deposit."
     ),
     "ColdkeySwapReannouncedTooEarly": (
-        "`announce_coldkey_swap` was called again before the reannouncement delay after the "
-        "previous announcement's execution block elapsed. Compare the current block with the "
-        "stored announcement time plus `ColdkeySwapReannouncementDelay` and retry later."
+        "Deprecated. Announcements are closed: swap in one call with `swap_coldkey` "
+        "(`btcli wallet swap-coldkey`)."
     ),
     "ColdkeySwapTooEarly": (
-        "`swap_coldkey_announced` (`btcli wallet swap-coldkey`) was executed before the "
-        "announcement delay had elapsed since `announce_coldkey_swap`. Check remaining "
+        "`swap_coldkey_announced` (`btcli tx swap-coldkey-announced`) was executed before the "
+        "announcement delay had elapsed. Check remaining "
         "blocks with `btcli wallet swap-check` and wait until then."
+    ),
+    "CommitPayloadTooLarge": (
+        "The encrypted weight commit exceeds the subnet's consensus payload limit. "
+        "Yuma accepts at most 5,000 bytes; Null accepts at most floor(32 KiB / mechanism_count). "
+        "Reduce the submitted weight row or check the subnet's epoch_consensus setting."
+    ),
+    "CommitQueueFull": (
+        "The subnet's Null timelock queue has reached its shared per-epoch limit of "
+        "64 KiB or 64 commits across emission mechanisms. Wait for the next epoch "
+        "before submitting another commit; the leading eligible validator can preempt "
+        "lower-priority rows."
     ),
     "CommitRevealDisabled": (
         "A weight commit or reveal was submitted on a subnet where commit-reveal is turned off. "
         "Check the `commit_reveal_weights_enabled` hyperparameter for the netuid "
-        "(`btcli sudo get --netuid <n>`); use plain `set_weights` instead when it is disabled."
+        "(`btcli hparams get --netuid <n>`); use plain `set_weights` instead when it is disabled."
     ),
     "CommitRevealEnabled": (
         "Plain `set_weights` was called on a subnet where commit-reveal is enabled, which "
@@ -188,7 +302,7 @@ DESCRIPTIONS: dict[str, str] = {
     "CommittingWeightsTooFast": (
         "The neuron committed weights again before the per-UID rate limit elapsed since its "
         "last commit on that subnet. Compare blocks since the last commit against the "
-        "`weights_rate_limit` hyperparameter (`btcli sudo get --netuid <n>`) and wait."
+        "`weights_rate_limit` hyperparameter (`btcli hparams get --netuid <n>`) and wait."
     ),
     "DelegateTakeTooHigh": (
         "The `take` argument exceeds the maximum delegate take allowed by the chain (18% by "
@@ -207,10 +321,14 @@ DESCRIPTIONS: dict[str, str] = {
         "`TxDelegateTakeRateLimit` storage item and retry later."
     ),
     "Deprecated": (
-        "The extrinsic has been removed and always fails, e.g. `schedule_swap_coldkey`, the "
-        "swap pallet's user-liquidity calls, or `sudo_set_total_issuance`. Migrate to the "
-        "replacement call noted in the deprecation (for coldkey swaps, "
-        "`btcli wallet announce-coldkey-swap` then `btcli wallet swap-coldkey`)."
+        "The extrinsic has been removed and always fails, e.g. `schedule_swap_coldkey`, "
+        "`announce_coldkey_swap` and `announce_coldkey_swap_v2` (coldkey swap announcements are "
+        "closed; swaps announced earlier can still be executed, disputed or cleared), the swap "
+        "pallet's user-liquidity calls, `sudo_set_total_issuance`, or the owner-cut setters "
+        "`sudo_set_subnet_owner_cut` / `sudo_set_owner_cut_enabled` (replaced by "
+        "`sudo_set_subnet_emission_weights`, `btcli subnets emission`). Migrate to the "
+        "replacement call noted in the deprecation (for coldkey swaps, `swap_coldkey`, "
+        "`btcli wallet swap-coldkey`)."
     ),
     "DisabledTemporarily": (
         "The operation has been temporarily switched off in the runtime, usually as a hotfix "
@@ -266,14 +384,14 @@ DESCRIPTIONS: dict[str, str] = {
         "feature; use a funded wallet or testnet TAO instead."
     ),
     "FirstEmissionBlockNumberAlreadySet": (
-        "`btcli sudo start` was issued for a subnet whose emissions have already been started. "
-        "Check with `btcli sudo check-start`; if the subnet is already emitting, no action is "
+        "`btcli hparams start` was issued for a subnet whose emissions have already been started. "
+        "Check with `btcli hparams check-start`; if the subnet is already emitting, no action is "
         "needed."
     ),
     "HotKeyAccountNotExists": (
         "The hotkey has no on-chain account, meaning it was never created through registration, "
         "so staking or delegation operations cannot reference it. Check the `Owner` storage for "
-        "the hotkey or `btcli wallet overview`; register the hotkey on a subnet first."
+        "the hotkey or `btcli wallet registrations`; register the hotkey on a subnet first."
     ),
     "HotKeyAlreadyDelegate": (
         "`become_delegate` was called for a hotkey that is already a delegate. Check the "
@@ -283,13 +401,14 @@ DESCRIPTIONS: dict[str, str] = {
     "HotKeyAlreadyRegisteredInSubNet": (
         "A registration or hotkey swap targeted a hotkey that already holds a UID on the subnet "
         "(or, for a swap without a netuid, on any subnet). Check the `Uids` storage for the "
-        "(netuid, hotkey) pair or `btcli wallet overview`; use a different hotkey or netuid."
+        "(netuid, hotkey) pair or `btcli wallet registrations`; use a different hotkey or netuid."
     ),
     "HotKeyNotRegisteredInNetwork": (
         "The hotkey is not registered on the relevant subnet, raised by "
-        "`serve_axon`/`serve_prometheus` for the serving netuid or by identity calls requiring "
-        "registration on any subnet. Verify registration with `btcli query uid --netuid <n>` "
-        "(or `btcli query netuids-for-hotkey`) and register via `btcli subnets register` first."
+        "`serve_axon`/`serve_prometheus`/`set_service` for the serving netuid or by "
+        "identity calls requiring registration on any subnet. Verify registration with "
+        "`btcli wallet registrations` (or `btcli query uid --netuid <n>` / `btcli query "
+        "netuids-for-hotkey`) and register via `btcli subnets register` first."
     ),
     "HotKeyNotRegisteredInSubNet": (
         "The hotkey holds no UID on the given netuid, so weight setting, commits, or UID "
@@ -315,7 +434,7 @@ DESCRIPTIONS: dict[str, str] = {
     "IncorrectWeightVersionKey": (
         "The `version_key` supplied with set_weights is older than the subnet's required "
         "weights version. Compare it against the `WeightsVersionKey` hyperparameter "
-        "(`btcli sudo get --netuid <n>`) and update the validator software or the key."
+        "(`btcli hparams get --netuid <n>`) and update the validator software or the key."
     ),
     "InputLengthsUnequal": (
         "A batch weights call passed vectors of different lengths, e.g. netuids vs commit "
@@ -411,7 +530,9 @@ DESCRIPTIONS: dict[str, str] = {
         "A generic out-of-range parameter on an admin or sudo call, e.g. mechanism counts, "
         "emission splits summing away from 65535, max UIDs or take bounds. Check the specific "
         "argument against the min/max storage items the extrinsic validates (e.g. "
-        "`MinAllowedUids`, `MaxMechanismCount`)."
+        "`MinAllowedUids`, `MaxMechanismCount`). Also a zero TAO/USD feed, a `move_gamma` to the "
+        "same hotkey, a `transfer_gamma` to the signer's own coldkey, or a gamma share naming its "
+        "own subnet."
     ),
     "InvalidVotingPowerEmaAlpha": (
         "The alpha passed to set the voting power EMA exceeds 10^18, which represents 1.0. "
@@ -457,13 +578,16 @@ DESCRIPTIONS: dict[str, str] = {
     ),
     "LiquidAlphaDisabled": (
         "Setting `alpha_low`/`alpha_high` was attempted while liquid alpha is disabled on the "
-        "subnet. Check the `LiquidAlphaOn` hyperparameter (`btcli sudo get --netuid <n>`) and "
+        "subnet. Check the `LiquidAlphaOn` hyperparameter (`btcli hparams get --netuid <n>`) and "
         "have the subnet owner enable liquid alpha first."
     ),
     "LockHotkeyMismatch": (
-        "The coldkey already has a conviction lock on this subnet bound to a different hotkey, "
-        "and locks for one coldkey per subnet must target a single hotkey. Check the existing "
-        "lock's hotkey in the lock storage for the coldkey and netuid, or move the lock first."
+        "A conviction lock on this subnet is bound to a different hotkey than the one in the "
+        "call. One coldkey may lock to only one hotkey per subnet: topping up `lock_stake` "
+        "must reuse that hotkey (`btcli conviction move` to retarget), and a stake transfer that "
+        "moves locked alpha must land on the receiver's existing lock hotkey "
+        "(`btcli stake transfer --destination-hotkey <lock-hotkey>`). Check the lock with "
+        "`btcli conviction show --netuid <n>` / `btcli stake list` (locked · free · lock → hotkey)."
     ),
     "LockIdOverFlow": (
         "The global network-registration lock id counter reached its u32 maximum while queueing "
@@ -474,7 +598,7 @@ DESCRIPTIONS: dict[str, str] = {
     "MaxWeightExceeded": (
         "After normalization, one of the submitted weights exceeds the subnet's maximum weight "
         "limit (self-weight is exempt). Check the `MaxWeightsLimit` hyperparameter "
-        "(`btcli sudo get --netuid <n>`) and flatten the weight vector before setting."
+        "(`btcli hparams get --netuid <n>`) and flatten the weight vector before setting."
     ),
     "MechanismDoesNotExist": (
         "The target subnet or its sub-mechanism does not exist: the netuid is unknown, the "
@@ -483,8 +607,8 @@ DESCRIPTIONS: dict[str, str] = {
         "subnet."
     ),
     "NeedWaitingMoreBlocksToStarCall": (
-        "The subnet owner ran `btcli sudo start` before enough blocks had passed since the "
-        "subnet was registered. Check readiness with `btcli sudo check-start` and retry once "
+        "The subnet owner ran `btcli hparams start` before enough blocks had passed since the "
+        "subnet was registered. Check readiness with `btcli hparams check-start` and retry once "
         "the window opens."
     ),
     "NetworkDissolveAlreadyQueued": (
@@ -499,14 +623,25 @@ DESCRIPTIONS: dict[str, str] = {
         "remaining blocks."
     ),
     "NeuronNoValidatorPermit": (
-        "The hotkey tried to set weights on other neurons without holding a validator permit on "
-        "that subnet. Check `ValidatorPermit` for the neuron's uid (e.g. via the metagraph or "
-        "`btcli subnets metagraph`) and whether its stake ranks it as a validator."
+        "The hotkey tried to set weights on other neurons, or to publish a service other than "
+        "the subnet owner's, without holding a validator permit on that subnet. Check "
+        "`ValidatorPermit` for the neuron's uid (e.g. via the metagraph or `btcli subnets "
+        "metagraph`) and whether its stake ranks it as a validator."
+    ),
+    "NotMechWeightDelegate": (
+        "The signer is not the validator's currently authorized delegate for this exact netuid "
+        "and mechanism, or the validator's grant is still moving after a hotkey change. Query "
+        "the delegate for the validator and mechanism, wait for lifecycle cleanup, and have the "
+        "validator grant or renew the delegation before retrying."
     ),
     "NewColdKeyIsHotkey": (
         "The proposed new coldkey in a coldkey swap is already an existing hotkey account, "
         "which is not allowed. Check the `Owner` storage for the candidate key to confirm it is "
         "not registered as a hotkey, and pick a fresh coldkey."
+    ),
+    "NewColdKeyIsSameWithOld": (
+        "swap_coldkey was called with `destination_coldkey` equal to the signing coldkey, so "
+        "there is nothing to swap. Supply a different destination coldkey."
     ),
     "NewHotKeyIsSameWithOld": (
         "swap_hotkey was called with `new_hotkey` equal to the current hotkey, so there is "
@@ -535,8 +670,12 @@ DESCRIPTIONS: dict[str, str] = {
     ),
     "NonAssociatedColdKey": (
         "The signing coldkey does not own the hotkey it is trying to operate on (stake, swap, "
-        "serve, children or take changes). Check the `Owner` storage entry for the hotkey, e.g. "
-        "via `btcli wallet overview`, and sign with the coldkey that registered it."
+        "serve, children or take changes), or the gamma deposit at the hotkey belongs to "
+        "another coldkey. Check the hotkey's `Owner` (`btcli wallet registrations`) or the "
+        "gamma deposit's coldkey (`btcli gamma show`), and sign with the coldkey that owns it. A "
+        "gamma transfer whose destination hotkey holds another coldkey's deposit, or holds none "
+        "and is another coldkey's hotkey, fails the same way; send to the receiver's balance or "
+        "one of its deposits."
     ),
     "NotEnoughAlphaOutToRecycle": (
         "A recycle or burn of alpha requested more than the subnet's outstanding alpha supply. "
@@ -555,8 +694,9 @@ DESCRIPTIONS: dict[str, str] = {
     ),
     "NotEnoughBalanceToStake": (
         "The coldkey's free balance is less than the TAO required, either the stake amount in "
-        "add_stake or the burn cost of a registration. Check `btcli wallet balance` against the "
-        "amount or the current registration burn (`Burn` storage for the netuid)."
+        "add_stake, the TAO of a gamma mint, or the burn cost of a registration. Check "
+        "`btcli wallet balance` against the amount or the current registration burn (`Burn` "
+        "storage for the netuid)."
     ),
     "NotEnoughStake": (
         "The caller's hotkey holds less stake than the action requires; a generic "
@@ -575,8 +715,10 @@ DESCRIPTIONS: dict[str, str] = {
     ),
     "NotEnoughStakeToWithdraw": (
         "An unstake, stake move, swap, or transfer requested more alpha than the hotkey-coldkey "
-        "pair holds on that subnet. Compare the requested amount against the pair's current "
-        "stake on the netuid (`btcli stake list` or the `Alpha` storage)."
+        "pair holds on that subnet. Compare the requested amount against that specific "
+        "position (`btcli stake list`) — conviction locks are coldkey-wide, so stake may sit "
+        "on a different hotkey than the lock target; move stake onto the origin hotkey first "
+        "or pass the hotkey that actually holds the balance."
     ),
     "NotRootSubnet": (
         "A call that only operates on the root network, such as setting root network weights, "
@@ -590,9 +732,10 @@ DESCRIPTIONS: dict[str, str] = {
     ),
     "Overflow": (
         "A checked arithmetic operation overflowed, e.g. incrementing `NextSubnetLeaseId` when "
-        "registering a leased network, or adding to a crowdloan's `raised` amount or "
-        "contributor count. Internal guard; inspect the amounts involved as this should not "
-        "occur with realistic values."
+        "registering a leased network, adding to a crowdloan's `raised` amount or "
+        "contributor count, or adding the collateral of a lending short to its proceeds. "
+        "Internal guard; inspect the amounts involved as this should not occur with realistic "
+        "values."
     ),
     "ProportionOverflow": (
         "The child proportions passed to `set_children` sum to more than u64::MAX. Reduce the "
@@ -601,13 +744,14 @@ DESCRIPTIONS: dict[str, str] = {
     ),
     "RegistrationNotPermittedOnRootSubnet": (
         "A neuron registration or child-hotkey operation (`register`, `burned_register`, "
-        "`set_children`) was called with the root netuid, where these calls are invalid. Check "
-        "the netuid argument; use a regular subnet, or `root_register` for root membership."
+        "`register_limit`, `set_children`) was called with the root netuid, where these calls "
+        "are invalid. Check the netuid argument; use a regular subnet, or `root_register` for "
+        "root membership."
     ),
     "RegistrationPriceLimitExceeded": (
-        "`burned_register` with a price limit failed because the subnet's current registration "
-        "burn cost exceeds the supplied `limit_price`. Check the current burn via `Burn` "
-        "storage or `btcli subnets list` and raise the limit or wait for the cost to decay."
+        "`register_limit` failed because the subnet's current registration cost exceeds the "
+        "supplied `limit_price`. Check the current cost with `btcli subnets burn-cost <n>` and "
+        "raise the limit (`btcli subnets register --max-burn`) or wait for the cost to decay."
     ),
     "RevealPeriodTooLarge": (
         "`set_reveal_period` was given a commit-reveal period above the compiled-in maximum "
@@ -629,9 +773,24 @@ DESCRIPTIONS: dict[str, str] = {
         "only happens on misconfigured or freshly bootstrapped chains. Verify netuid 0 exists "
         "in `NetworksAdded`."
     ),
+    "BasketConcentrationCapExceeded": (
+        "The `swap_basket` buy would leave the destination holding above the "
+        "`BasketConcentrationCap` share of fund NAV (holdings marked at realizable value; the "
+        "cap is u16-normalized, so 4096 means 1/16). Buy less, or spread the fund across more "
+        "holdings — at the 1/16 cap a traded fund needs at least 16. Query "
+        "`BasketConcentrationCap` for the live cap. Not enforced while the chain has fewer "
+        "subnets than the cap demands."
+    ),
+    "RootWeightSettingDisabled": (
+        "Retired on current runtimes: the `set_root_weights` extrinsic and its network-wide "
+        "gate were removed. Funds have no target vector — dividends accumulate in place on "
+        "their origin subnet and composition changes only through `swap_basket`. Seeing this "
+        "error means the chain is running an older runtime."
+    ),
     "RootStakeLocked": (
-        "A root (netuid 0) unstake was attempted before `RootStakeUnlockInterval` blocks "
-        "elapsed since the coldkey/hotkey's last root stake add or remove. Check "
+        "A root (netuid 0) exit was attempted before `RootStakeUnlockInterval` blocks "
+        "elapsed since the coldkey/hotkey's last root stake add, remove, or claim. Applies to "
+        "`remove_stake` and to move/swap/transfer off root. Check "
         "`LastColdkeyHotkeyStakeBlock` against the current block and wait out the hold window "
         "(or leave the interval at 0 via sudo if the lock is not intended)."
     ),
@@ -657,7 +816,8 @@ DESCRIPTIONS: dict[str, str] = {
     ),
     "SlippageTooHigh": (
         "A stake, unstake, or move would move the price past the slippage-protection limit "
-        "(default 5% tolerance). Retry, raise `--rate-tolerance`, or disable protection with "
+        "(default 5% tolerance), or a gamma mint would credit less than its minimum. Retry, "
+        "raise `--rate-tolerance`, or, for stake, disable protection with "
         "`--no-slippage-protection`; check the current price with `btcli subnets price`."
     ),
     "StakeTooLowForRoot": (
@@ -679,13 +839,14 @@ DESCRIPTIONS: dict[str, str] = {
         "transactions out and retry in a later block."
     ),
     "StartCallNotReady": (
-        "`btcli sudo start` was run before `StartCallDelay` blocks elapsed since the subnet "
-        "was registered. Check readiness with `btcli sudo check-start` and wait for the "
+        "`btcli hparams start` was run before `StartCallDelay` blocks elapsed since the subnet "
+        "was registered. Check readiness with `btcli hparams check-start` and wait for the "
         "remainder."
     ),
     "SubNetRegistrationDisabled": (
         "Neuron registration is switched off: either the subnet's `NetworkRegistrationAllowed` "
-        "flag is false, or network creation has not opened yet (`NetworkRegistrationStartBlock` "
+        "flag is false, the PoW-specific toggle is off for a pow_register call, or network "
+        "creation has not opened yet (`NetworkRegistrationStartBlock` "
         "is in the future). Check the network_registration_allowed hyperparameter for the "
         "netuid."
     ),
@@ -700,6 +861,93 @@ DESCRIPTIONS: dict[str, str] = {
         "(`btcli subnets list`) against the subnet limit and retry once a subnet becomes "
         "prunable."
     ),
+    "EmissionWeightsLengthMismatch": (
+        "`sudo_set_subnet_emission_weights` was given `uids` and `values` lists of different "
+        "lengths. Each slot index in `uids` needs exactly one share in `values`; pass the two "
+        "lists pairwise (e.g. `uids=[2, 3, 4]`, `values=[owner, validator, miner]`)."
+    ),
+    "EmissionWeightIndexOutOfRange": (
+        "`sudo_set_subnet_emission_weights` named a slot index outside the five-slot emission "
+        "weight vector. Valid indices are 0 = burn, 1 = recycle, 2 = owner, 3 = validator, "
+        "4 = miner; gamma shares are set with `sudo_set_subnet_emission_weights_v2`."
+    ),
+    "EmissionWeightIndexDuplicated": (
+        "`sudo_set_subnet_emission_weights` listed the same slot index twice in `uids`. Give "
+        "each slot at most once per call."
+    ),
+    "EmissionWeightsDoNotSumToOne": (
+        "The five slots and the subnet's gamma shares do not sum to exactly `u64::MAX` (1.0), "
+        "so raising one share requires lowering another in the same call. `btcli subnets "
+        "emission set-value/increase/decrease` renormalize the other slots for you; with a "
+        "raw call, give shares that total 18446744073709551615 with the gamma shares "
+        "(`sudo_set_subnet_emission_weights` keeps omitted slots; "
+        "`sudo_set_subnet_emission_weights_v2` sets omitted slots to zero)."
+    ),
+    "BurnEmissionMustBeZero": (
+        "Deprecated. Slot 0 (burn) may be any share. Kept so SCALE error indices stay stable."
+    ),
+    "RecycleEmissionMustBeZero": (
+        "Deprecated. Slot 1 (recycle) may be any share. Kept so SCALE error indices stay stable."
+    ),
+    "BurnRecycleEmissionAboveMaximum": (
+        "Deprecated. Slots 0 (burn) and 1 (recycle) of the emission weight vector may take "
+        "any combined share so teams can burn or recycle miner emission. Kept so SCALE "
+        "error indices stay stable."
+    ),
+    "OwnerEmissionAboveMaximum": (
+        "Slot 2 (owner) of the emission weight vector exceeds the 33% ceiling. The subnet "
+        "owner may take at most 0.33 of block emission; lower the owner share (0 disables the "
+        "owner cut entirely on subnets that were not created through a lease)."
+    ),
+    "LeasedSubnetOwnerCutBelowMinimum": (
+        "The subnet was created through a crowdloan lease, so slot 2 (owner) of its emission "
+        "weight vector may not drop below the 18% launch default that lease contributors are "
+        "paid from. Keep the owner share at or above 0.18 on lease-created subnets."
+    ),
+    "ValidatorEmissionAboveMaximum": (
+        "Slot 3 (validator) of the emission weight vector exceeds the 50% ceiling. Validator "
+        "dividends may draw at most 0.50 of block emission; lower the validator share."
+    ),
+    "ValidatorEmissionTooLowToPreserveRoot": (
+        "Slot 3 (validator) of the emission weight vector is at or below root's baseline "
+        "share. Every block the chain pays root `min(V, r)` of the subnet's emission off the "
+        "top of the validator slot, where `r = V0 * x / (x + A)` is what root would earn with "
+        "the default validator share V0 (0.41) and the global TaoWeight (`x` = root TAO times "
+        "that weight, `A` = the subnet's alpha issuance), recomputed from live state; alpha "
+        "validators get `V - min(V, r)`. A set with `V <= r` would leave validators nothing, "
+        "so it is rejected. `btcli subnets emission show --netuid <n>` prints the baseline "
+        "and the floor for this block. Raise the validator share above it and resubmit."
+    ),
+    "MinerEmissionBelowMinimum": (
+        "Deprecated. Slot 4 (miner) of the emission weight vector may be zero so teams can "
+        "burn or recycle miner emission. Kept so SCALE error indices stay stable."
+    ),
+    "EmissionWeightsNotSettableOnRoot": (
+        "`sudo_set_subnet_emission_weights` was called for netuid 0. The root network has no "
+        "alpha emission to divide, so it carries no emission weight vector; pass a subnet "
+        "netuid."
+    ),
+    "EmissionSlotsNotAscending": (
+        "`sudo_set_subnet_emission_weights_v2` got a split whose slots are out of order or "
+        "repeated. List each slot at most once, in declared order (burn, recycle, owner, "
+        "validator, miner, then gamma slots by netuid)."
+    ),
+    "GammaEmissionAboveMaximum": (
+        "A gamma share in the emission split is above the 10% maximum per target subnet. "
+        "Lower the share."
+    ),
+    "GammaEmissionTargetNotWhitelisted": (
+        "A gamma share in the emission split names a subnet root has not whitelisted for "
+        "gamma emission. Only whitelisted subnets can be targets; remove that share (a share of "
+        "0 in btcli or the SDK does this)."
+    ),
+    "TooManyGammaShares": (
+        "The emission split has more than 16 gamma shares. Drop gamma shares to at most 16."
+    ),
+    "GammaEmissionNotSettableOnLeasedSubnet": (
+        "The subnet is under a lease, and a leased subnet cannot set gamma shares in its "
+        "emission split until the lease ends."
+    ),
     "SubnetNotExists": (
         "The netuid passed to the call does not correspond to a registered subnet. Verify the "
         "netuid argument against `NetworksAdded` or `btcli subnets list`; the subnet may also "
@@ -707,8 +955,8 @@ DESCRIPTIONS: dict[str, str] = {
     ),
     "SubtokenDisabled": (
         "The subnet's alpha token is not yet enabled, so staking, swapping, and trading on it "
-        "are blocked until the owner runs `btcli sudo start` after registration. Check "
-        "readiness with `btcli sudo check-start`."
+        "are blocked until the owner runs `btcli hparams start` after registration. Check "
+        "readiness with `btcli hparams check-start`."
     ),
     "SymbolAlreadyInUse": (
         "The token symbol requested for the subnet is already assigned to another subnet. Scan "
@@ -739,14 +987,25 @@ DESCRIPTIONS: dict[str, str] = {
         "against that hyperparameter and wait for the next interval to start."
     ),
     "TooManyUIDsPerMechanism": (
-        "Setting max UIDs or mechanism count would make max_uids times mechanism_count exceed "
-        "the chain default of 256 UIDs per subnet. Check `MaxAllowedUids` and the subnet's "
-        "mechanism count so their product stays within the limit."
+        "The requested subnet UID capacity exceeds its consensus limit. Null consensus allows "
+        "`MaxAllowedUids` up to 2500 independently of mechanism count. Yuma consensus requires "
+        "max UIDs times mechanism count to remain at most 256. Reduce `MaxAllowedUids`, reduce "
+        "the mechanism count on Yuma, or switch to a consensus mode that supports the capacity."
+    ),
+    "TooManyWeightsForNullMechanism": (
+        "A Null-consensus weight row exceeds the shared 2500-entry budget divided by the "
+        "subnet's current mechanism count, rounded down with a minimum of one entry. Reduce "
+        "the UID list to that per-mechanism limit; opaque timelocked commits are checked at "
+        "reveal. Yuma-consensus rows do not use this additional limit."
     ),
     "TooManyUnrevealedCommits": (
-        "`commit_weights` (or a CRv3 commit) failed because the hotkey already has 10 "
-        "unrevealed commits queued on the subnet. Inspect `WeightCommits` for the hotkey and "
-        "reveal or let old commits expire before committing again."
+        "Legacy hash commits (`commit_weights` and `commit_mechanism_weights`) reached their "
+        "fixed limit of 10 unexpired entries in `WeightCommits` for this hotkey and mechanism. "
+        "Reveal one or wait for it to expire. For a Yuma CRv3 timelocked commit, the hotkey "
+        "reached the subnet's `MaxTimelockedCommitsPerHotkey` limit in the current mechanism "
+        "and commit epoch. Check that setting and `TimelockedWeightCommits`. A setting of 0 "
+        "pauses new Yuma commits even with an empty queue; root must raise it before retrying. "
+        "Otherwise, retry in a later commit epoch or after root raises the cap."
     ),
     "TransactorAccountShouldBeHotKey": (
         "The extrinsic must be signed by the hotkey itself, but a different account (typically "
@@ -772,8 +1031,8 @@ DESCRIPTIONS: dict[str, str] = {
     "TxRateLimitExceeded": (
         "An owner or admin transaction (e.g. `set_children`, tempo or hyperparameter updates, "
         "setting the owner hotkey) was repeated within its rate-limit window for that key and "
-        "subnet. Check when the same transaction type last succeeded and wait for the limit to "
-        "pass."
+        "subnet, or the oracle fed the TAO/USD price twice in one block. Check when the same "
+        "transaction type last succeeded and wait for the limit to pass."
     ),
     "UidMapCouldNotBeCleared": (
         "During a UID reshuffle or trim, clearing the subnet's `Uids` map left residual entries "
@@ -824,5 +1083,106 @@ DESCRIPTIONS: dict[str, str] = {
         "Withdrawing TAO from the coldkey (e.g. paying a registration burn or adding stake) "
         "would leave the account at zero, below what keeps it alive. Check the coldkey's free "
         "balance and leave at least the existential deposit after the amount withdrawn."
+    ),
+    "InvalidBatchLength": (
+        "A per-subnet weight batch (`batch_set_weights`, `batch_commit_weights`, "
+        "`batch_reveal_weights`) was empty or had more items than there are networks. Send "
+        "at least one item and at most one per subnet."
+    ),
+    "TooManyStakingHotkeys": (
+        "The coldkey already stakes through the maximum number of hotkeys, either its own "
+        "cap or the smaller cap that third-party stake transfers may fill. Stake to a hotkey "
+        "the coldkey already stakes through, or unstake from unused hotkeys first."
+    ),
+    "ColdkeySwapTooHeavy": (
+        "The coldkey swap needs more work than one call allows: the coldkey stakes through too "
+        "many hotkeys, holds too many stake positions or pending network registrations, the "
+        "destination has more than 128 lock rows, the two coldkeys together hold more than 128 "
+        "gamma deposits, the network registration queue is too long, or the swap's work leaves "
+        "too little of its weight for the walk over every subnet. Unstake from or move stake off "
+        "unused hotkeys and subnets, or move gamma into fewer deposits and close empty ones, to "
+        "consolidate, then retry the swap."
+    ),
+    "TaoUsdPriceUnavailable": (
+        "Gamma cannot be minted because the TAO/USD price is unusable: there is no feed, or "
+        "the last feed is more than 300 blocks old. Check `tao_usd_price` and retry once the "
+        "oracle has fed."
+    ),
+    "GammaDisabled": (
+        "Gamma minting is switched off network-wide (`GammaEnabled`) or on this subnet (the "
+        "`gamma_enabled` hyperparameter). Root enables it network-wide; the subnet owner or "
+        "root enables the subnet. In an emission split, a gamma share names a subnet with gamma "
+        "disabled; remove that share (a share of 0 in btcli or the SDK does this)."
+    ),
+    "TooManyGammaDeposits": (
+        "The coldkey would hold more than 64 gamma deposits on this subnet, by opening one or "
+        "by a coldkey swap into it, or another coldkey's transfer would open one for it while it "
+        "holds 32 or more in all. Move gamma into an existing deposit, or close an empty one with "
+        "`close_gamma_deposit`, then retry."
+    ),
+    "GammaDepositDoesNotExist": (
+        "The hotkey holds no gamma deposit on this subnet. List the coldkey's deposits with "
+        "the `gamma_deposits` read."
+    ),
+    "GammaDepositNotEmpty": (
+        "Only an empty gamma deposit can be closed. Moving, withdrawing or sending its whole "
+        "balance closes it; once its hotkey has spent it to zero, close it."
+    ),
+    "GammaDepositSpenderMismatch": (
+        "Deprecated. Gamma deposits have no spender; the deposit's hotkey spends it."
+    ),
+    "GammaDepositDailySpendCapMismatch": (
+        "A mint or deposit named a daily spend cap, but the gamma deposit it credits has another. "
+        "A named cap opens a new deposit and must match an existing one's. Mint or deposit "
+        "without naming one, or change the deposit's cap with "
+        "`set_gamma_deposit_daily_spend_cap` first. A move fails the same way when the "
+        "destination deposit has a looser daily spend cap than the origin's, or none: gamma "
+        "under a cap never moves under a looser one. Withdraw it to the balance to take it out "
+        "from under its cap."
+    ),
+    "NotGammaDepositSpender": (
+        "Deprecated. Gamma deposits have no spender; the deposit's hotkey spends it."
+    ),
+    "InsufficientGammaBalance": (
+        "The spend or transfer is above the gamma deposit's balance, or the transfer is above "
+        "the coldkey's gamma balance. The `gamma_deposit` read gives `spendable_gamma`, what the "
+        "hotkey can spend now, and `gamma_balances` a coldkey's balances."
+    ),
+    "GammaDepositDailySpendCapExceeded": (
+        "The spend is above what the gamma deposit's daily spend cap allows now. The cap "
+        "refills over a day. The `gamma_deposit` read gives `spendable_gamma`, what the hotkey "
+        "can spend now."
+    ),
+    "ServiceDoesNotExist": (
+        "Gamma is spent only at a hotkey listed as a service on the deposit's subnet, and this "
+        "one is not. List the subnet's services with the `services` read."
+    ),
+    "ColdkeySwapDestinationReserved": (
+        "This account is reserved as the destination of an in-flight coldkey-swap "
+        "announcement, so it cannot be registered as a hotkey and another coldkey cannot "
+        "swap into it until that announcement is executed, cleared, released by the "
+        "destination, reset by root, or the reservation TTL expires. Wait for the "
+        "reservation to clear, have the destination call "
+        "`release_own_coldkey_swap_destination_reservation`, or choose a different account. A "
+        "gamma transfer that would open a deposit for such a coldkey fails the same way; send to "
+        "its balance or an open deposit."
+    ),
+    "ColdkeySwapDestinationReservationNotFound": (
+        "No live coldkey-swap destination reservation exists for this account, so "
+        "`release_own_coldkey_swap_destination_reservation` has nothing to free. Confirm "
+        "the account is the reserved destination of an in-flight announcement."
+    ),
+    "ColdkeySwapDestinationHasLendingPositions": (
+        "The destination coldkey of a coldkey swap holds an open lending position (a short "
+        "or a long). Such a destination is refused, whatever the source coldkey holds: at "
+        "`announce_coldkey_swap_v2`, which names the destination, and when the swap is "
+        "carried out, where the whole swap reverts and nothing moves. Read "
+        "`Lending.HolderPositions` for the destination. Close the destination's positions, "
+        "or choose a destination that holds none."
+    ),
+    "LendingSwapNotFilled": (
+        "A lending trade (the sale of an open or the buy-back of a close) was filled only in "
+        "part by the pool, which refuses to trade past its price limit. The whole call is "
+        "rolled back. Open or close a smaller amount, or wait for more pool liquidity."
     ),
 }

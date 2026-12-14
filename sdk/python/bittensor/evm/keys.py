@@ -18,7 +18,6 @@ password resolves through the same chain as coldkeys (explicit argument,
 from __future__ import annotations
 
 import contextlib
-import getpass
 import json
 import os
 import stat
@@ -29,6 +28,9 @@ from pathlib import Path
 from eth_account import Account
 from eth_account.signers.local import LocalAccount
 
+from ..keyfiles import Keyfile
+from ..masked_input import masked_input
+from ..wallet import check_path_name
 from ..wallets import DEFAULT_WALLET_PATH
 from .addresses import h160_to_ss58, normalize_h160
 
@@ -44,16 +46,16 @@ class EvmKeyInfo:
 
     name: str
     address: str  # 0x-prefixed h160
-    ss58_mirror: str  # where its native-side balance lives
+    ss58_mirror: str  # deterministic legacy mirror; resolve chain aliases before funding
     path: str
 
 
 def _evm_dir(wallet_name: str, wallet_path: str = DEFAULT_WALLET_PATH) -> Path:
-    return Path(wallet_path).expanduser() / wallet_name / _EVM_DIR
+    return Path(wallet_path).expanduser() / check_path_name(wallet_name, "wallet name") / _EVM_DIR
 
 
 def keyfile_path(name: str, wallet_name: str, wallet_path: str = DEFAULT_WALLET_PATH) -> Path:
-    return _evm_dir(wallet_name, wallet_path) / name
+    return _evm_dir(wallet_name, wallet_path) / check_path_name(name, "EVM key name")
 
 
 def _info(path: Path) -> "EvmKeyInfo | None":
@@ -107,7 +109,8 @@ def write_keystore_file(path: Path, keystore: dict) -> None:
 
 
 def _write_keystore(path: Path, keystore: dict) -> None:
-    write_keystore_file(path, keystore)
+    # The wallet's own keystore is replaced atomically, so an overwrite never keeps a wider mode.
+    Keyfile(path)._write_data((json.dumps(keystore, indent=2) + "\n").encode(), overwrite=True)
 
 
 def _resolve_password(password: "str | None", *, confirm: bool) -> str:
@@ -124,11 +127,11 @@ def _resolve_password(password: "str | None", *, confirm: bool) -> str:
         return env
     if not sys.stdin.isatty():
         raise ValueError("no password available: pass one explicitly or set BT_WALLET_PASSWORD")
-    first = getpass.getpass("EVM key password: ")
+    first = masked_input("EVM key password: ")
     if not first:
         raise ValueError("empty password")
     if confirm:
-        second = getpass.getpass("Retype password: ")
+        second = masked_input("Retype password: ")
         if first != second:
             raise ValueError("passwords do not match")
     return first

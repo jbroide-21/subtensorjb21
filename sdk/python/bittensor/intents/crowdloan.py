@@ -10,13 +10,17 @@ themselves) and dissolves the loan. Amounts are TAO.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from functools import partial
+from typing import Any, ClassVar, Optional
 
 from .._generated import calls
-from ._money import Money, Spend, tao_amount
-from .base import BuiltCall, Intent
+from .._pinned import compose_pinned_call
+from ._money import ALL, UNBOUNDED, Money, Spend, tao_amount
+from .base import Intent
+from .registration import has_burned_registration
 from .registry import build as build_intent
 from .registry import register
+from .staking import _stakeable_rao
 
 CROWDLOAN_ID_HELP = "Identifier of the crowdloan, assigned when it was created."
 
@@ -31,7 +35,8 @@ class CreateCrowdloan(Intent):
     contributions until ``end``. Provide exactly one of ``target_ss58`` (the
     address that receives the raised funds on finalize) or ``call`` (an inner
     intent, ``{"op": ..., ...args}``, dispatched with the creator's origin on
-    finalize) — supplying both or neither is rejected. If the cap is reached
+    finalize) — supplying both or neither is rejected. Submit burned hotkey
+    registration separately from the crowdloan. If the cap is reached
     the creator finalizes with ``finalize_crowdloan``. Passing ``end`` only
     stops new contributions — nothing is refunded automatically: the creator
     returns contributions with ``refund_crowdloan`` (contributors may also
@@ -81,19 +86,38 @@ class CreateCrowdloan(Intent):
     def __post_init__(self):
         if bool(self.target_ss58) == bool(self.call):
             raise ValueError("provide exactly one of target_ss58 or call")
+        if has_burned_registration(self.call or {}):
+            raise ValueError("Crowdloan finalization cannot include burned registration")
+        self._inner = None
+        if self.call:
+            args = dict(self.call)
+            op = args.pop("op", None)
+            if not op:
+                raise ValueError("crowdloan 'call' needs an 'op' key")
+            self._inner = build_intent(op, args)
         self.deposit_tao = tao_amount(self.deposit_tao)
         self.min_contribution_tao = tao_amount(self.min_contribution_tao)
         self.cap_tao = tao_amount(self.cap_tao)
 
     async def build(self, substrate, wallet: Any):
         inner = None
-        if self.call:
-            args = dict(self.call)
-            op = args.pop("op", None)
-            if not op:
-                raise ValueError("crowdloan 'call' needs an 'op' key")
-            built = await build_intent(op, args).build(substrate, wallet)
-            inner = built.call if isinstance(built, BuiltCall) else built
+        if self._inner is not None:
+            from ..executor import _compose_nested_intent_call, _OriginView
+            from ..receiving import account_for_read
+            from ..signing import public_view
+
+            origin = _OriginView(
+                await account_for_read(substrate, self.coldkey_address(wallet)), wallet=wallet
+            )
+            # Finalization dispatches as this same creator. Preserve its public
+            # scheme and derivation mode when selecting nested composite calls.
+            origin.crypto_type = getattr(public_view(wallet, "coldkey"), "crypto_type", None)
+            origin.account_mode = getattr(wallet, "account_mode", None)
+            # Creation stores this call; it does not dispatch it under the
+            # current origin's batch filter. Its guards execute on finalization.
+            inner, _ = await _compose_nested_intent_call(
+                substrate, self._inner, origin, wrapper="crowdloan"
+            )
         return await substrate.compose(
             calls.Crowdloan.create(
                 deposit=self.deposit_tao.rao,
@@ -109,7 +133,17 @@ class CreateCrowdloan(Intent):
         return f"create crowdloan (cap {self.cap_tao}, deposit {self.deposit_tao}, end {self.end})"
 
     def spend(self) -> Spend:
-        return self.deposit_tao
+        # The finalize call dispatches as the creator, so its spend counts too.
+        inner = self._inner.spend() if self._inner is not None else None
+        if inner is UNBOUNDED:
+            return UNBOUNDED
+        return self.deposit_tao if inner is None else self.deposit_tao + inner
+
+    def touches_netuids(self) -> list[int]:
+        return self._inner.touches_netuids() if self._inner is not None else []
+
+    def affects_all_subnets(self) -> bool:
+        return self._inner is not None and self._inner.affects_all_subnets()
 
 
 @register
@@ -124,32 +158,52 @@ class ContributeCrowdloan(Intent):
     back when the creator calls ``refund_crowdloan``, or the contributor can
     ``withdraw_crowdloan`` themselves any time before finalization. On
     success, the funds go to the loan's target or fund its inner call.
+    Pass ``all`` to contribute the whole free balance minus the existential
+    deposit and a small fee headroom.
     """
 
     op = "contribute_crowdloan"
     signer = "coldkey"
     wraps = (("Crowdloan", "contribute"),)
+    all_amount_fields: ClassVar[tuple[str, ...]] = ("amount_tao",)
 
     crowdloan_id: int = field(metadata={"help": CROWDLOAN_ID_HELP})
     amount_tao: Money = field(
         metadata={
-            "help": "Amount to contribute; moved into the crowdloan's pot. Recoverable "
-            "via refund or withdraw while the loan is not finalized."
+            "help": "Amount to contribute, or ``all``. Moved into the crowdloan's "
+            "pot. Recoverable via refund or withdraw while the loan is not finalized."
         }
     )
 
     def __post_init__(self):
-        self.amount_tao = tao_amount(self.amount_tao)
+        self.amount_tao = tao_amount(self.amount_tao, allow_all=True)
 
     async def build(self, substrate, wallet: Any):
-        return await substrate.compose(
-            calls.Crowdloan.contribute(crowdloan_id=self.crowdloan_id, amount=self.amount_tao.rao)
+        params = {"crowdloan_id": self.crowdloan_id}
+        derived = {}
+        if self.amount_tao == ALL:
+            derived["amount"] = partial(_stakeable_rao, substrate, wallet)
+        else:
+            params["amount"] = self.amount_tao.rao
+        return await compose_pinned_call(
+            substrate, "Crowdloan", "contribute", params, derived=derived
         )
 
     def summary(self) -> str:
-        return f"contribute {self.amount_tao} to crowdloan {self.crowdloan_id}"
+        amount = "ALL free TAO" if self.amount_tao == ALL else str(self.amount_tao)
+        return f"contribute {amount} to crowdloan {self.crowdloan_id}"
+
+    async def warnings(self, substrate, signer_address: str) -> list[str]:
+        if self.amount_tao == ALL:
+            return [
+                "contributes the entire free balance "
+                "(minus the existential deposit and fee headroom)"
+            ]
+        return []
 
     def spend(self) -> Spend:
+        if self.amount_tao == ALL:
+            return UNBOUNDED
         return self.amount_tao
 
 

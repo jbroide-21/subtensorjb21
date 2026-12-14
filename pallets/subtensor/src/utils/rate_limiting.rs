@@ -24,7 +24,10 @@ impl TransactionType {
     /// Get the rate limit for a specific transaction type
     pub fn rate_limit<T: Config>(&self) -> u64 {
         match self {
-            Self::SetChildren => 150, // 30 minutes
+            // No rate limit for set_children (limit 0 always passes). Keep the
+            // `SetChildren` variant for SCALE/storage compatibility; last-block
+            // recording still tracks schedule time for pending-child invalidation.
+            Self::SetChildren => 0,
             Self::SetChildkeyTake => TxChildkeyTakeRateLimit::<T>::get(),
             Self::RegisterNetwork => NetworkRateLimit::<T>::get(),
             Self::MechanismCountUpdate => MechanismCountSetRateLimit::<T>::get(),
@@ -40,6 +43,10 @@ impl TransactionType {
         match self {
             Self::SetWeightsVersionKey => (Tempo::<T>::get(netuid) as u64)
                 .saturating_mul(WeightsVersionKeyRateLimit::<T>::get()),
+            // The emission weight vector has its own configured limit, keyed per subnet.
+            Self::OwnerHyperparamUpdate(Hyperparameter::EmissionWeights) => {
+                SubnetEmissionWeightsRateLimit::<T>::get()
+            }
             // Owner hyperparameter updates are rate-limited by N tempos on the subnet (sudo configurable)
             Self::OwnerHyperparamUpdate(_) => {
                 let epochs = OwnerHyperparamRateLimit::<T>::get() as u64;
@@ -214,6 +221,16 @@ pub enum Hyperparameter {
     TriggerEpoch = 31,
     CollateralLockShare = 32,
     CollateralDrainRatio = 33,
+    LiquidAlphaConsensusMode = 34,
+    EpochConsensus = 35,
+    BurnRegistrationAllowed = 36,
+    MinDifficulty = 37,
+    Difficulty = 38,
+    /// `set_subnet_emission_weights`; configured blocks per subnet rather than by tempo.
+    EmissionWeights = 39,
+    SubnetGammaEnabled = 40,
+    /// Per-channel commitment burn configuration.
+    CommitBurn = 41,
 }
 
 impl<T: Config> Pallet<T> {

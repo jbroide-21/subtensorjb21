@@ -11,7 +11,7 @@ import {
     generateKeyringPair,
     getBasketRate,
     getBasketShares,
-    setRootWeights,
+    settleBasketDividends,
     startCall,
     sudoSetAdminFreezeWindow,
     sudoSetEmaPriceHalvingPeriod,
@@ -20,16 +20,15 @@ import {
     sudoSetSubnetMovingAlpha,
     sudoSetSubtokenEnabled,
     sudoSetTempo,
-    sudoSetWeightsSetRateLimit,
     tao,
     waitForBlocks,
 } from "../../utils";
 import { rootRegister } from "../../utils/subnet.ts";
 import { swapHotkey } from "../../utils/swap.ts";
 
-// Shared setup: creates two subnets, registers oldHotkey on both (and on root), points its
-// basket weight vector at the subnets, stakes on ROOT and both subnets, then waits for the
-// unified basket fund (BasketRate / BasketShares) to accumulate.
+// Shared setup: creates two subnets, registers oldHotkey on both (and on root), stakes on
+// ROOT and both subnets, then waits for the unified basket fund (BasketRate / BasketShares)
+// to accumulate from dividends landing in place on both subnets.
 async function setupTwoSubnetsWithBasket(
     api: TypedApi<typeof subtensor>,
     ROOT_NETUID: number,
@@ -65,14 +64,15 @@ async function setupTwoSubnetsWithBasket(
     await sudoSetSubtokenEnabled(api, ROOT_NETUID, true);
 
     const netuid1 = await addNewSubnetwork(api, owner1Hotkey, owner1Coldkey);
-    await startCall(api, netuid1, owner1Coldkey);
     log(`Created netuid1: ${netuid1}`);
 
     const netuid2 = await addNewSubnetwork(api, owner2Hotkey, owner2Coldkey);
-    await startCall(api, netuid2, owner2Coldkey);
     log(`Created netuid2: ${netuid2}`);
 
     for (const netuid of [netuid1, netuid2]) {
+        // The slow EMA settings do not accelerate the independent 600-block fast
+        // EMA. settleBasketDividends reseeds that anchor after pool funding.
+        await sudoSetSubtokenEnabled(api, netuid, true);
         await sudoSetTempo(api, netuid, 5);
         await sudoSetEmaPriceHalvingPeriod(api, netuid, 1);
     }
@@ -96,16 +96,17 @@ async function setupTwoSubnetsWithBasket(
     await addStake(api, owner1Coldkey, owner1Hotkey.address, netuid1, tao(50));
     await addStake(api, owner2Coldkey, owner2Hotkey.address, netuid2, tao(50));
 
-    // Register oldHotkey on the root subnet and point its basket weight vector at both
-    // subnets: without weights, root dividends are recycled and no fund accrues.
+    // Register oldHotkey on the root subnet: its root dividends accumulate in its fund as
+    // alpha on the subnets they are earned on.
     await rootRegister(api, oldHotkeyColdkey, oldHotkey.address);
     log("oldHotkey registered on root");
-    await sudoSetWeightsSetRateLimit(api, ROOT_NETUID, 0);
-    await setRootWeights(api, oldHotkey, [netuid1, netuid2], [32768, 32768]);
-    log("Set oldHotkey root weights: 50/50 across netuid1/netuid2");
+
+    await startCall(api, netuid1, owner1Coldkey);
+    await startCall(api, netuid2, owner2Coldkey);
 
     log("Waiting 30 blocks for the basket fund to accumulate...");
     await waitForBlocks(api, 30);
+    await settleBasketDividends(api, oldHotkey.address, [netuid1, netuid2]);
 
     return { oldHotkey, oldHotkeyColdkey, newHotkey, netuid1, netuid2 };
 }

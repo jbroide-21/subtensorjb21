@@ -12,10 +12,15 @@ use std::collections::BTreeSet;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use bittensor_core::client::{as_str, as_u128, field, value_bytes, variant_name};
+use bittensor_core::client::{as_str, as_u128, field, value_bytes};
 use bittensor_core::codec::Value;
+use bittensor_core::keys::Keypair;
+#[cfg(feature = "pq-prover")]
+use bittensor_core::keys::{CRYPTO_HASHED, CRYPTO_MLDSA65_FIXED, CRYPTO_SR25519};
 use bittensor_core::transaction::{Executor, IntentCall, Policy, SignerRole, Spend, Wallet};
 use bittensor_core::CoreError;
+#[cfg(feature = "pq-prover")]
+use codec::Encode;
 use e2e_support::*;
 
 fn value_list(value: &Value) -> &[Value] {
@@ -64,6 +69,20 @@ fn value_contains_u128(value: &Value, expected: u128) -> bool {
     }
 }
 
+fn revealed_commitment_contains(value: &Value, expected: &[u8]) -> bool {
+    let Value::List(reveals) = value else {
+        return false;
+    };
+    reveals.iter().any(|reveal| {
+        let Value::Tuple(fields) = reveal else {
+            return false;
+        };
+        matches!(fields.as_slice(), [data, block]
+            if value_bytes(data).as_deref() == Some(expected)
+                && as_u128(block).is_some_and(|block| block > 0))
+    })
+}
+
 macro_rules! intent_plan_test {
     ($name:ident, $op:literal) => {
         #[test]
@@ -84,7 +103,6 @@ macro_rules! intent_plan_test {
 intent_plan_test!(intent_add_proxy, "add_proxy");
 intent_plan_test!(intent_add_stake, "add_stake");
 intent_plan_test!(intent_add_stake_limit, "add_stake_limit");
-intent_plan_test!(intent_announce_coldkey_swap, "announce_coldkey_swap");
 intent_plan_test!(intent_associate_evm_key, "associate_evm_key");
 intent_plan_test!(intent_associate_hotkey, "associate_hotkey");
 intent_plan_test!(intent_batch, "batch");
@@ -141,30 +159,11 @@ intent_plan_test!(intent_set_mechanism_count, "set_mechanism_count");
 intent_plan_test!(intent_set_perpetual_lock, "set_perpetual_lock");
 intent_plan_test!(intent_set_subnet_identity, "set_subnet_identity");
 
-/// Root Reborn retires `set_root_claim_type`. Keep the named slots so the
-/// base-branch e2e matrix builder's fixed test count stays satisfied; the
-/// SDK helper remains for older runtimes / offline policy checks only.
-#[test]
-fn intent_set_root_claim_type() {
-    assert!(IntentCall::set_root_claim_type("KeepSubnets", None).is_err());
-    assert!(IntentCall::set_root_claim_type("Swap", None).is_ok());
-}
-
-#[test]
-fn test_root_claim_type_variants() {
-    assert!(IntentCall::set_root_claim_type("Swap", None).is_ok());
-    assert!(IntentCall::set_root_claim_type("Keep", None).is_ok());
-    assert!(IntentCall::set_root_claim_type("KeepSubnets", Some(vec![1])).is_ok());
-}
-
-#[test]
-fn test_keep_subnets_requires_subnets() {
-    assert!(IntentCall::set_root_claim_type("KeepSubnets", None).is_err());
-}
 intent_plan_test!(intent_set_take, "set_take");
 intent_plan_test!(intent_set_weights, "set_weights");
 intent_plan_test!(intent_stake_burn, "stake_burn");
 intent_plan_test!(intent_start_call, "start_call");
+intent_plan_test!(intent_swap_coldkey, "swap_coldkey");
 intent_plan_test!(intent_swap_coldkey_announced, "swap_coldkey_announced");
 intent_plan_test!(intent_swap_hotkey, "swap_hotkey");
 intent_plan_test!(intent_swap_stake, "swap_stake");
@@ -466,8 +465,201 @@ fn test_compose_nested_sudo_call() {
     assert_eq!(as_u128(&after), Some(before.saturating_add(1)));
 }
 
+// PROTECTED_REGRESSION: payments and signing retain the original funded AccountId after the default migration; changes require explicit human approval.
+#[cfg(feature = "pq-prover")]
+fn default_rotating_migration_preserves_received_funds_and_authorizes_during_freeze(
+    ctx: &TestContext,
+) {
+    const MNEMONIC: &str = "bottom drive obey lake curtain smoke basket hold race lonely fit walk";
+    let account = Keypair::from_mnemonic(MNEMONIC, CRYPTO_SR25519, None).expect("mnemonic account");
+    let address = account.public_key_bytes();
+    let mini = bittensor_core::keys::mini_secret_from_mnemonic(MNEMONIC, None).unwrap();
+    let base = bittensor_core::keys::derive_hashed_v1_migration_seed(&mini);
+    let algorithm = bittensor_core::keys::hashed_v1_alg_byte(CRYPTO_HASHED).unwrap();
+    let master = bittensor_core::keys::scope_hashed_v1_migration_seed(
+        &base,
+        &address,
+        &ctx.client.genesis_hash(),
+        algorithm,
+    )
+    .expect("derive scoped migration master");
+    let rotating = Keypair::from_migrated_seed(&master, address, CRYPTO_HASHED, 42).unwrap();
+    let commitment = rotating.hashed_commitment(0).unwrap();
+    let runtime = ctx.client.runtime().expect("local runtime metadata");
+    let fund = runtime
+        .compose_call(
+            "Balances",
+            "transfer_keep_alive",
+            &record([
+                ("dest", s(account.ss58_address())),
+                ("value", u128v(amount_tao(10))),
+            ]),
+        )
+        .expect("compose funding transfer");
+    let funded = ctx
+        .client
+        .submit(&fund, &ctx.alice.coldkey, None, None, true)
+        .expect("fund migration account");
+    assert_success(&funded);
+
+    // Use a funded PQ Sudo so freeze preserves a usable governance path.
+    let root = Keypair::from_seed(&[42; 32], CRYPTO_MLDSA65_FIXED).unwrap();
+    let submit = |module, name, args: Value, signer: &Keypair, sudo: bool| {
+        let inner = runtime.compose_call(module, name, &args).unwrap();
+        let call = if sudo {
+            runtime
+                .compose_call("Sudo", "sudo", &record([("call", bytes(inner))]))
+                .unwrap()
+        } else {
+            inner
+        };
+        assert_success(&ctx.client.submit(&call, signer, None, None, true).unwrap());
+    };
+    submit(
+        "AdminUtils",
+        "sudo_set_hashed_accounts_enabled",
+        record([("enabled", Value::Bool(true))]),
+        &ctx.alice.coldkey,
+        true,
+    );
+    submit(
+        "Balances",
+        "transfer_keep_alive",
+        record([
+            ("dest", s(root.ss58_address())),
+            ("value", u128v(amount_tao(3))),
+        ]),
+        &ctx.alice.coldkey,
+        false,
+    );
+    submit(
+        "Sudo",
+        "set_key",
+        record([("new", s(root.ss58_address()))]),
+        &ctx.alice.coldkey,
+        false,
+    );
+    submit(
+        "PqKeys",
+        "set_ec_frozen",
+        record([("frozen", Value::Bool(true))]),
+        &root,
+        true,
+    );
+    assert_eq!(
+        ctx.client.query("PqKeys", "EcFrozen", &[], None).unwrap(),
+        Value::Bool(true)
+    );
+    let proof = bittensor_core::pq_prover::migrate_proof(
+        &mini,
+        algorithm,
+        &commitment,
+        ctx.client.genesis_hash(),
+    )
+    .expect("local mnemonic migration proof");
+    let migrate = runtime
+        .compose_call(
+            "PqKeys",
+            "migrate_with_proof",
+            &record([
+                ("address", s(account.ss58_address())),
+                (
+                    "descriptor",
+                    record([
+                        ("version", u128v(1)),
+                        ("scheme", s("Sr25519")),
+                        ("initial_commitment", bytes(commitment.to_vec())),
+                    ]),
+                ),
+                ("proof", bytes(proof)),
+            ]),
+        )
+        .expect("compose mnemonic migration");
+    let mut unsigned = vec![4u8];
+    unsigned.extend_from_slice(&migrate);
+    let mut encoded = Vec::new();
+    codec::Compact(u32::try_from(unsigned.len()).expect("extrinsic length"))
+        .encode_to(&mut encoded);
+    encoded.extend_from_slice(&unsigned);
+    let unsigned = encoded;
+    let hash = format!("0x{}", hex::encode(sp_core::hashing::blake2_256(&unsigned)));
+    let result = ctx
+        .client
+        .submit_encoded(&unsigned, hash, true)
+        .expect("submit mnemonic migration");
+    assert_success(&result);
+
+    let transfer = runtime
+        .compose_call(
+            "Balances",
+            "transfer_keep_alive",
+            &record([
+                ("dest", s(ctx.bob.coldkey.ss58_address())),
+                ("value", u128v(amount_tao(1))),
+            ]),
+        )
+        .expect("compose transfer");
+    let nonce = ctx
+        .client
+        .account_next_index(&account.ss58_address())
+        .expect("migration account nonce");
+    let rejected = ctx
+        .client
+        .submit(&transfer, &account, Some(nonce), None, true)
+        .expect("classical authorization rejection");
+    assert!(
+        !rejected.success,
+        "migrated account accepted EC authorization"
+    );
+    assert_eq!(
+        ctx.client
+            .account_next_index(&account.ss58_address())
+            .expect("unchanged nonce"),
+        nonce
+    );
+    let descriptor_account =
+        Keypair::from_hashed_descriptor(&rotating.authorization_descriptor().unwrap(), 42)
+            .unwrap()
+            .ss58_address();
+    let previous = ctx.client.balance_rao(&account.ss58_address()).unwrap();
+    let wrong_balance = ctx.client.balance_rao(&descriptor_account).unwrap();
+    submit(
+        "Balances",
+        "transfer_keep_alive",
+        record([
+            ("dest", s(rotating.hashed_receiving_address().unwrap())),
+            ("value", u128v(amount_tao(1))),
+        ]),
+        &root,
+        false,
+    );
+    assert_eq!(
+        ctx.client.balance_rao(&account.ss58_address()).unwrap(),
+        previous + amount_tao(1)
+    );
+    assert_eq!(
+        ctx.client.balance_rao(&descriptor_account).unwrap(),
+        wrong_balance
+    );
+    let bob_before = ctx
+        .client
+        .balance_rao(&ctx.bob.coldkey.ss58_address())
+        .unwrap();
+    assert_success(
+        &ctx.client
+            .submit(&transfer, &rotating, None, None, true)
+            .unwrap(),
+    );
+    assert_eq!(
+        ctx.client
+            .balance_rao(&ctx.bob.coldkey.ss58_address())
+            .unwrap(),
+        bob_before + amount_tao(1)
+    );
+}
+
 #[test]
-fn test_raw_call_escape_hatch_and_commitment() {
+fn test_regular_commitment_stays_readable() {
     let ctx = TestContext::new();
     let netuid = ctx.owned_subnet();
     let hotkey = ctx.alice.hotkey.ss58_address();
@@ -512,8 +704,13 @@ fn test_raw_call_escape_hatch_and_commitment() {
         )
         .expect("commitment read");
     assert!(!matches!(commitment, Value::Null));
-    assert!(
-        value_contains_str(&commitment, "hello") || value_contains_str(&commitment, "0x68656c6c6f")
+    let fields = field(&commitment, "info")
+        .and_then(|info| field(info, "fields"))
+        .expect("commitment fields");
+    let raw = value_list(fields).first().expect("one commitment field");
+    assert_eq!(
+        field(raw, "Raw5").and_then(value_bytes).as_deref(),
+        Some(b"hello".as_slice())
     );
     let revealed = ctx
         .client
@@ -528,21 +725,134 @@ fn test_raw_call_escape_hatch_and_commitment() {
 }
 
 #[test]
-fn test_coldkey_swap_announcement_flow() {
+fn test_timelocked_commitment_reveals_plaintext() {
+    let ctx = TestContext::new();
+    let netuid = ctx.owned_subnet();
+    let hotkey = ctx.alice.hotkey.ss58_address();
+    let plaintext = b"rust-sdk-timelock-e2e";
+
+    // Wait for the localnet's drand bridge to establish its current round,
+    // then leave enough time to encrypt and submit before the target pulse.
+    let drand_deadline = Instant::now() + Duration::from_secs(30);
+    let last_stored_round = loop {
+        let value = ctx
+            .client
+            .query("Drand", "LastStoredRound", &[], None)
+            .expect("last drand round read");
+        if let Some(round) = as_u128(&value).and_then(|round| u64::try_from(round).ok()) {
+            if round > 0 {
+                break round;
+            }
+        }
+        assert!(
+            Instant::now() < drand_deadline,
+            "timed out waiting for the drand bridge to initialize"
+        );
+        thread::sleep(Duration::from_millis(100));
+    };
+    let reveal_round = last_stored_round.saturating_add(2);
+    let (encrypted, encrypted_round) =
+        bittensor_core::timelock::encrypt_at_round(plaintext, reveal_round)
+            .expect("timelock encryption");
+    assert_eq!(encrypted_round, reveal_round);
+
+    let timelocked = Value::Dict(vec![(
+        s("TimelockEncrypted"),
+        record([
+            ("encrypted", bytes(encrypted)),
+            ("reveal_round", u64v(reveal_round)),
+        ]),
+    )]);
+    let info = record([("fields", list([list([timelocked])]))]);
+    let call = IntentCall::new(
+        "raw_timelocked_commitment",
+        SignerRole::Hotkey,
+        "Commitments",
+        "set_commitment",
+        record([("netuid", u(netuid)), ("info", info)]),
+    )
+    .touches([netuid])
+    .raw();
+    let result = ctx
+        .executor()
+        .execute(&call, &ctx.alice)
+        .expect("timelocked commitment submits");
+    assert_success(&result);
+
+    let pending = ctx
+        .client
+        .query(
+            "Commitments",
+            "CommitmentOf",
+            &[u(netuid), s(hotkey.clone())],
+            None,
+        )
+        .expect("pending timelocked commitment read");
+    assert!(!matches!(pending, Value::Null));
+    assert!(value_contains_str(&pending, "TimelockEncrypted"));
+    assert!(value_contains_u128(&pending, u128::from(reveal_round)));
+    let before_reveal = ctx
+        .client
+        .query(
+            "Commitments",
+            "RevealedCommitments",
+            &[u(netuid), s(hotkey.clone())],
+            None,
+        )
+        .expect("revealed commitments read before target round");
+    assert!(matches!(before_reveal, Value::Null));
+
+    let reveal_deadline = Instant::now() + Duration::from_secs(45);
+    let revealed = loop {
+        let value = ctx
+            .client
+            .query(
+                "Commitments",
+                "RevealedCommitments",
+                &[u(netuid), s(hotkey.clone())],
+                None,
+            )
+            .expect("revealed commitments read");
+        if revealed_commitment_contains(&value, plaintext) {
+            break value;
+        }
+        if Instant::now() >= reveal_deadline {
+            let current_round = ctx
+                .client
+                .query("Drand", "LastStoredRound", &[], None)
+                .expect("last drand round diagnostic");
+            let pending = ctx
+                .client
+                .query(
+                    "Commitments",
+                    "CommitmentOf",
+                    &[u(netuid), s(hotkey.clone())],
+                    None,
+                )
+                .expect("pending commitment diagnostic");
+            panic!(
+                "timed out waiting for commitment reveal at drand round {reveal_round}; \
+                 LastStoredRound: {current_round:#?}; CommitmentOf: {pending:#?}; \
+                 RevealedCommitments: {value:#?}"
+            );
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    assert!(revealed_commitment_contains(&revealed, plaintext));
+
+    let pending_after_reveal = ctx
+        .client
+        .query("Commitments", "CommitmentOf", &[u(netuid), s(hotkey)], None)
+        .expect("commitment read after reveal");
+    assert!(matches!(pending_after_reveal, Value::Null));
+}
+
+#[test]
+fn test_coldkey_swap() {
     let ctx = TestContext::new();
     let swapper = random_wallet();
     let new_cold = random_wallet().coldkey.ss58_address();
     let swapper_address = swapper.coldkey.ss58_address();
-    let before = ctx
-        .client
-        .query(
-            "SubtensorModule",
-            "ColdkeySwapAnnouncements",
-            &[s(swapper_address.clone())],
-            None,
-        )
-        .expect("announcement read");
-    assert!(matches!(before, Value::Null));
 
     let funding = transfer(swapper_address.clone(), amount_tao(2));
     let funded = ctx
@@ -551,63 +861,27 @@ fn test_coldkey_swap_announcement_flow() {
         .expect("fund swapper");
     assert_success(&funded);
 
-    let hash = bittensor_core::keys::public_key_from_ss58(&new_cold)
-        .map(|public| sp_core::hashing::blake2_256(&public))
-        .expect("new coldkey public key");
-    let announce = IntentCall::new(
-        "announce_coldkey_swap",
+    let swap = IntentCall::new(
+        "swap_coldkey",
         SignerRole::Coldkey,
         "SubtensorModule",
-        "announce_coldkey_swap",
-        record([("new_coldkey_hash", bytes(hash.to_vec()))]),
+        "swap_coldkey",
+        record([("destination_coldkey", s(new_cold.clone()))]),
     );
     let result = Executor::new(&ctx.client)
-        .execute(&announce, &swapper)
-        .expect("announcement submits");
+        .execute(&swap, &swapper)
+        .expect("coldkey swap submits");
     assert_success(&result);
-    let announcement = ctx
+    let successor = ctx
         .client
         .query(
             "SubtensorModule",
-            "ColdkeySwapAnnouncements",
-            &[s(swapper_address.clone())],
+            "ColdkeySuccessor",
+            &[s(swapper_address)],
             None,
         )
-        .expect("announcement read");
-    assert!(!matches!(announcement, Value::Null));
-    assert!(
-        tuple(&announcement)
-            .first()
-            .and_then(as_u128)
-            .unwrap_or_default()
-            > 0
-    );
-    assert_eq!(
-        value_bytes(&tuple(&announcement)[1]).as_deref(),
-        Some(hash.as_slice())
-    );
-    let disputed = ctx
-        .client
-        .query(
-            "SubtensorModule",
-            "ColdkeySwapDisputes",
-            &[s(swapper_address.clone())],
-            None,
-        )
-        .expect("coldkey swap dispute read");
-    assert_eq!(as_u128(&disputed).unwrap_or_default(), 0);
-
-    let early = IntentCall::new(
-        "swap_coldkey_announced",
-        SignerRole::Coldkey,
-        "SubtensorModule",
-        "swap_coldkey_announced",
-        record([("new_coldkey", s(new_cold))]),
-    );
-    let result = Executor::new(&ctx.client)
-        .execute(&early, &swapper)
-        .expect("early swap submits");
-    assert!(!result.success);
+        .expect("coldkey successor read");
+    assert_eq!(as_str(&successor), Some(new_cold.as_str()));
 }
 
 #[test]
@@ -1022,6 +1296,272 @@ fn test_proxy_flow() {
 }
 
 #[test]
+fn test_gamma_lifecycle() {
+    const TAO_USD_PRICE: u64 = 400_000_000_000;
+    const GAMMA: u128 = 1_000_000_000;
+    let ctx = TestContext::new();
+    let alice = ctx.alice.coldkey.ss58_address();
+    let service = ctx.alice.hotkey.ss58_address();
+    let execute = |intent: &IntentCall, wallet: &Wallet| {
+        let result = ctx
+            .executor()
+            .execute(intent, wallet)
+            .expect("call submits");
+        assert_success(&result);
+        result
+    };
+    let sudo = |function: &str, params: Value| {
+        let inner = ctx
+            .client
+            .compose_call("AdminUtils", function, &params)
+            .expect("admin call composes");
+        let call = IntentCall::new(
+            "raw_sudo",
+            SignerRole::Coldkey,
+            "Sudo",
+            "sudo",
+            record([("call", bytes(inner))]),
+        )
+        .raw();
+        execute(&call, &ctx.alice);
+    };
+    let gamma = |function: &str, params: Value| {
+        IntentCall::new(
+            function,
+            SignerRole::Coldkey,
+            "SubtensorModule",
+            function,
+            params,
+        )
+    };
+    let feed = || {
+        let price = record([("price", u64v(TAO_USD_PRICE))]);
+        execute(&gamma("feed_tao_usd_price", price), &ctx.alice);
+    };
+    let read = |method: &str, params: &[Value]| {
+        ctx.client
+            .runtime_call("GammaRuntimeApi", method, params, None)
+            .unwrap_or_else(|error| panic!("{method}: {error}"))
+    };
+    // The hotkey, holding no TAO, spends at the service for free.
+    let spend = |netuid: u16, wallet: &Wallet, amount: u128| {
+        let call = IntentCall::new(
+            "spend_gamma",
+            SignerRole::Hotkey,
+            "SubtensorModule",
+            "spend_gamma",
+            record([
+                ("service", s(service.clone())),
+                ("netuid", u(netuid)),
+                ("amount", u128v(amount)),
+            ]),
+        );
+        let result = execute(&call, wallet);
+        value_u128(
+            event_attributes(&result, "SubtensorModule", "GammaSpent").expect("GammaSpent"),
+            "amount",
+        )
+    };
+    let spent = |netuid: u16, hotkey: &str| {
+        let params = [u(netuid), s(service.clone()), s(hotkey)];
+        let spent = ctx
+            .client
+            .query("SubtensorModule", "GammaSpent", &params, None)
+            .expect("spent read");
+        as_u128(&spent).expect("spent")
+    };
+    let balance = |netuid: u16, hotkey: &str| {
+        let info = read("get_gamma_deposit", &[u(netuid), s(hotkey)]);
+        value_u128(field(&info, "deposit").expect("deposit"), "balance")
+    };
+
+    sudo(
+        "sudo_set_admin_freeze_window",
+        record([("window", u16v(0))]),
+    );
+    sudo(
+        "sudo_set_tao_usd_price_oracle",
+        record([("oracle", s(alice.clone()))]),
+    );
+    feed();
+    sudo("sudo_set_gamma_enabled", record([("enabled", boolv(true))]));
+
+    // The owner enables its subnet.
+    let netuid = ctx.owned_subnet();
+    let enable = IntentCall::new(
+        "set_hyperparameter",
+        SignerRole::Coldkey,
+        "AdminUtils",
+        "sudo_set_subnet_gamma_enabled",
+        record([("netuid", u(netuid)), ("enabled", boolv(true))]),
+    );
+    execute(&enable, &ctx.alice);
+
+    // The owner's coldkey publishes the owner hotkey's service.
+    let url = "https://example.com/services.json";
+    let publish = IntentCall::new(
+        "set_service",
+        SignerRole::Coldkey,
+        "SubtensorModule",
+        "set_service",
+        record([
+            ("netuid", u(netuid)),
+            ("hotkey", s(service.clone())),
+            ("url", bytes(url)),
+        ]),
+    );
+    let result = execute(&publish, &ctx.alice);
+    assert!(event_attributes(&result, "SubtensorModule", "ServiceSet").is_some());
+    let published = ctx
+        .client
+        .query(
+            "SubtensorModule",
+            "Services",
+            &[u(netuid), s(service.clone())],
+            None,
+        )
+        .expect("service read");
+    assert_eq!(
+        field(&published, "url").and_then(text_bytes).as_deref(),
+        Some(url)
+    );
+
+    // Mint with TAO against the quote; the pool can move by a block's emission.
+    let api_wallet = random_wallet();
+    let api_key = api_wallet.hotkey.ss58_address();
+    execute(
+        &gamma(
+            "try_associate_hotkey",
+            record([("hotkey", s(api_key.clone()))]),
+        ),
+        &ctx.alice,
+    );
+    let amount = amount_tao(10);
+    let quote = read("sim_mint_gamma", &[u(netuid), u128v(amount)]);
+    let quoted = as_u128(&tuple(field(&quote, "Ok").expect("quote"))[2]).expect("quoted gamma");
+    let mint = gamma(
+        "mint_gamma",
+        record([
+            ("hotkey", s(api_key.clone())),
+            ("netuid", u(netuid)),
+            ("amount", u128v(amount)),
+            ("min_amount_out", u128v(quoted / 100 * 99)),
+            ("daily_spend_cap", Value::Null),
+        ]),
+    );
+    let result = execute(&mint, &ctx.alice);
+    let minted = event_attributes(&result, "SubtensorModule", "GammaMinted").expect("GammaMinted");
+    let minted_gamma = value_u128(minted, "gamma");
+    assert_eq!(value_u128(minted, "tao"), amount);
+    assert!(minted_gamma.abs_diff(quoted) <= quoted / 100);
+    assert_eq!(balance(netuid, &api_key), minted_gamma);
+
+    let terms = |function: &str, name: &str, value: Value, hotkey: &str| {
+        let params = record([("hotkey", s(hotkey)), ("netuid", u(netuid)), (name, value)]);
+        execute(&gamma(function, params), &ctx.alice);
+    };
+    terms(
+        "set_gamma_deposit_daily_spend_cap",
+        "daily_spend_cap",
+        u128v(GAMMA),
+        &api_key,
+    );
+    assert_eq!(spend(netuid, &api_wallet, GAMMA), GAMMA);
+    assert_eq!(balance(netuid, &api_key), minted_gamma - GAMMA);
+    assert_eq!(spent(netuid, &api_key), GAMMA);
+
+    let moved_wallet = random_wallet();
+    let moved_key = moved_wallet.hotkey.ss58_address();
+    execute(
+        &gamma(
+            "try_associate_hotkey",
+            record([("hotkey", s(moved_key.clone()))]),
+        ),
+        &ctx.alice,
+    );
+    let moving = gamma(
+        "move_gamma",
+        record([
+            ("origin_hotkey", s(api_key.clone())),
+            ("destination_hotkey", s(moved_key.clone())),
+            ("netuid", u(netuid)),
+            ("amount", u128v(u128::from(u64::MAX))),
+        ]),
+    );
+    let result = execute(&moving, &ctx.alice);
+    assert!(event_attributes(&result, "SubtensorModule", "GammaDepositClosed").is_some());
+    assert!(matches!(
+        read("get_gamma_deposit", &[u(netuid), s(api_key.clone())]),
+        Value::Null
+    ));
+    let moved = read("get_gamma_deposit", &[u(netuid), s(moved_key.clone())]);
+    let terms_moved = field(&moved, "deposit").expect("deposit");
+    let daily_spend_cap = field(terms_moved, "daily_spend_cap").expect("daily spend cap");
+    assert_eq!(value_u128(daily_spend_cap, "cap"), GAMMA);
+    assert_eq!(value_u128(terms_moved, "balance"), minted_gamma - GAMMA);
+
+    terms(
+        "set_gamma_deposit_daily_spend_cap",
+        "daily_spend_cap",
+        Value::Null,
+        &moved_key,
+    );
+    assert_eq!(
+        spend(netuid, &moved_wallet, minted_gamma - GAMMA),
+        minted_gamma - GAMMA
+    );
+    assert_eq!(balance(netuid, &moved_key), 0);
+    assert_eq!(spent(netuid, &moved_key), minted_gamma - GAMMA);
+    let close = gamma(
+        "close_gamma_deposit",
+        record([("hotkey", s(moved_key.clone())), ("netuid", u(netuid))]),
+    );
+    let result = execute(&close, &ctx.alice);
+    assert!(event_attributes(&result, "SubtensorModule", "GammaDepositClosed").is_some());
+
+    let alice_hot = ctx.alice.hotkey.ss58_address();
+    execute(
+        &add_stake(alice_hot.clone(), netuid, amount_tao(10)),
+        &ctx.alice,
+    );
+    feed();
+    let staked_key = random_wallet().hotkey.ss58_address();
+    execute(
+        &gamma(
+            "try_associate_hotkey",
+            record([("hotkey", s(staked_key.clone()))]),
+        ),
+        &ctx.alice,
+    );
+    let alpha = amount_tao(1);
+    assert!(field(
+        &read("sim_mint_gamma_with_stake", &[u(netuid), u128v(alpha)]),
+        "Ok"
+    )
+    .is_some());
+    let mint = gamma(
+        "mint_gamma_with_stake",
+        record([
+            ("origin_hotkey", s(alice_hot)),
+            ("destination_hotkey", s(staked_key.clone())),
+            ("netuid", u(netuid)),
+            ("alpha_amount", u128v(alpha)),
+            ("min_amount_out", u128v(0)),
+            ("daily_spend_cap", Value::Null),
+        ]),
+    );
+    let result = execute(&mint, &ctx.alice);
+    let minted = event_attributes(&result, "SubtensorModule", "GammaMinted").expect("GammaMinted");
+    assert_eq!(value_u128(minted, "tao"), 0);
+    assert_eq!(value_u128(minted, "alpha"), alpha);
+    assert!(event_attributes(&result, "SubtensorModule", "AlphaBurned").is_some());
+
+    let deposits = read("get_gamma_deposits_for_coldkey", &[s(alice.clone())]);
+    assert!(value_contains_str(&deposits, &staked_key));
+    assert!(!value_contains_str(&deposits, &moved_key));
+}
+
+#[test]
 fn test_block_number() {
     let ctx = TestContext::new();
     assert!(ctx.client.block_number().expect("block number") > 0);
@@ -1210,6 +1750,8 @@ fn test_transfer_moves_exactly_the_amount() {
         ctx.client.balance_rao(&bob).expect("Bob balance") - before,
         amount_tao(3)
     );
+    #[cfg(feature = "pq-prover")]
+    default_rotating_migration_preserves_received_funds_and_authorizes_during_freeze(&ctx);
 }
 
 #[test]

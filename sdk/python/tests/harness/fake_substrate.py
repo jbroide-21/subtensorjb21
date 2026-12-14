@@ -14,6 +14,7 @@ Storage model:
 - unseeded items fall back to ``DEFAULT_STORAGE`` (permissive values chosen so
   intent pre-flight checks pass: the hotkey is registered, no rate limits,
   commit-reveal off), then to ``None`` — exactly what a miss decodes to.
+- unseeded entries in ``missing_storage`` model absent runtime metadata.
 
 Writes are recorded, never applied: ``submit`` appends to ``submissions`` and
 returns the next queued :class:`ExtrinsicResult` (default: success). Chain
@@ -27,9 +28,11 @@ from hashlib import blake2b
 from typing import Any, AsyncIterator, Optional
 
 from bittensor._transport import codec as codec_mod
-from bittensor._transport.contract import MultisigAccount
+from bittensor._transport.contract import HashedSigningSnapshot, MultisigAccount
+from bittensor._transport.errors import RuntimeApiNotFound, StorageFunctionNotFound
 from bittensor.balance import Balance
 from bittensor.result import ExtrinsicResult
+from bittensor.settings import DEFAULT_ERA_PERIOD
 
 # Value returned for storage items not seeded by the test. Keyed by
 # (module, item); chosen so intent build/warnings pre-flight checks pass.
@@ -47,12 +50,15 @@ DEFAULT_STORAGE: dict[tuple[str, str], Any] = {
     ("SubtensorModule", "NetworksAdded"): True,
     ("SubtensorModule", "BlocksSinceLastStep"): 0,
     ("SubtensorModule", "Burn"): 10**9,
+    ("SubtensorModule", "TotalAlphaStaked"): 0,
     ("SubtensorModule", "Difficulty"): 10**7,
     ("SubtensorModule", "ImmunityPeriod"): 4096,
     ("SubtensorModule", "SubnetworkN"): 0,
     ("SubtensorModule", "NetworkRegisteredAt"): 0,
     ("SubtensorModule", "SubnetLocked"): 10**9,
     ("SubtensorModule", "SubnetEmissionEnabled"): True,
+    ("SubtensorModule", "SubnetGammaEmissionWhitelisted"): False,
+    ("SubtensorModule", "GammaSpent"): 0,
     ("System", "Account"): {"data": {"free": 0, "reserved": 0, "frozen": 0}},
     ("Timestamp", "Now"): 1_700_000_000_000,
 }
@@ -60,7 +66,10 @@ DEFAULT_STORAGE: dict[tuple[str, str], Any] = {
 DEFAULT_CONSTANTS: dict[tuple[str, str], Any] = {
     ("Aura", "SlotDuration"): 12_000,
     ("Balances", "ExistentialDeposit"): 500,
+    ("Multisig", "DepositBase"): 132_000_000,
+    ("Multisig", "DepositFactor"): 32_000_000,
     ("SubtensorModule", "InitialStartCallDelay"): 100,
+    ("SubtensorModule", "KeySwapCost"): 100_000_000,
 }
 
 # Runtime-API results answered when the test seeds nothing. Chosen so intent
@@ -69,13 +78,132 @@ DEFAULT_CONSTANTS: dict[tuple[str, str], Any] = {
 DEFAULT_RUNTIME: dict[tuple[str, str], Any] = {
     ("SwapRuntimeApi", "current_alpha_price"): 10**9,  # 1 TAO per alpha
     ("SubnetRegistrationRuntimeApi", "get_network_registration_cost"): 10**9,
+    ("BetaBasketRuntimeApi", "get_validator_basket"): [],
+    # 1 TAO buys 1 alpha worth 1 TAO, minting 400 gamma.
+    ("GammaRuntimeApi", "sim_mint_gamma"): {"Ok": (10**9, 10**9, 400 * 10**9)},
+    ("GammaRuntimeApi", "sim_mint_gamma_with_stake"): {"Ok": (10**9, 10**9, 400 * 10**9)},
+    # 1 alpha staked, for the mint_gamma_with_stake sample.
+    ("StakeInfoRuntimeApi", "get_stake_info_for_hotkey_coldkey_netuid"): {"stake": 10**9},
+    # Lending at its launch parameters, on a pool of 1,000 TAO and 1,000 alpha.
+    ("LendingRuntimeApi", "params"): {
+        "is_shorting_enabled": True,
+        "short": {
+            "cover_bps": 40_000,
+            "max_short_share_bps": 100,
+            "max_short_duration_blocks": 50_400,
+        },
+        "lending": {
+            "min_notional": 10**9,
+            "apr_bps": 1_800,
+            "yield_margin_bps": 500,
+            "rate_cap_bps": 20_000,
+            "charge_interval_blocks": 1_800,
+        },
+    },
+    ("LendingRuntimeApi", "long_params"): {
+        "is_longing_enabled": True,
+        "is_buy_longing_enabled": True,
+        "long": {
+            "dump_cover_bps": 10_000,
+            "max_long_share_bps": 100,
+            "max_long_duration_blocks": 50_400,
+            "apr_bps": 1_800,
+            "rate_cap_bps": 20_000,
+        },
+    },
+    # v1 MarketViewV1 shape (no long_staker_yield_bps) for older-runtime fallback.
+    ("LendingRuntimeApi", "market"): {
+        "pool_tao": 1_000 * 10**9,
+        "pool_alpha": 1_000 * 10**9,
+        "spot_price": {"bits": 2**64},
+        "synthetic_outstanding": 0,
+        "residual_alpha": 0,
+        "short_proceeds_total": 0,
+        "cap_room": 9 * 10**9,
+        "staker_yield_bps": 0,
+        "base_rate_bps": 1_800,
+        "long_lift_total": 0,
+        "long_cap_room": 9 * 10**9,
+        "long_base_rate_bps": 1_800,
+        "in_emission_set": True,
+        "is_dissolving": False,
+    },
+    # v2 MarketView: adds long_staker_yield_bps (LendingRuntimeApi::market_v2).
+    ("LendingRuntimeApi", "market_v2"): {
+        "pool_tao": 1_000 * 10**9,
+        "pool_alpha": 1_000 * 10**9,
+        "spot_price": {"bits": 2**64},
+        "synthetic_outstanding": 0,
+        "residual_alpha": 0,
+        "short_proceeds_total": 0,
+        "cap_room": 9 * 10**9,
+        "staker_yield_bps": 0,
+        "base_rate_bps": 1_800,
+        "long_lift_total": 0,
+        "long_cap_room": 9 * 10**9,
+        "long_staker_yield_bps": 0,
+        "long_base_rate_bps": 1_800,
+        "in_emission_set": True,
+        "is_dissolving": False,
+    },
+    # A short of 1 alpha sells for 1 TAO and needs 3 TAO of collateral; its close
+    # buys the alpha back for 1 TAO.
+    ("LendingRuntimeApi", "quote_open_short"): {
+        "Ok": {
+            "proceeds": 10**9,
+            "notional": 10**9,
+            "cover": 4 * 10**9,
+            "min_collateral": 3 * 10**9,
+        }
+    },
+    ("LendingRuntimeApi", "quote_close_short"): {
+        "Ok": {"interest": 0, "cost": 10**9, "refund": 3 * 10**9}
+    },
+    # A long of 1 TAO takes 1 alpha out of the pool and needs 0.5 alpha of
+    # collateral; its close repays the 1 TAO.
+    ("LendingRuntimeApi", "quote_open_long"): {
+        "Ok": {"lifted_alpha": 10**9, "required_alpha": 15 * 10**8}
+    },
+    ("LendingRuntimeApi", "quote_close_long"): {
+        "Ok": {
+            "interest_burned": 0,
+            "alpha_sold": 0,
+            "lifted_tao": 10**9,
+            "lifted_alpha": 10**9,
+            "collateral_returned": 10**9,
+        }
+    },
+    # A buying long of 1 TAO takes 1 alpha out of the pool, needs 0.5 alpha of
+    # collateral and buys 0.9 alpha; its close sells 1.1 alpha for the 1 TAO.
+    ("LendingRuntimeApi", "quote_open_buy_long"): {
+        "Ok": {"lifted_alpha": 10**9, "required_alpha": 15 * 10**8, "alpha_bought": 9 * 10**8}
+    },
+    ("LendingRuntimeApi", "quote_close_buy_long"): {
+        "Ok": {
+            "interest_burned": 0,
+            "interest_alpha_sold": 0,
+            "lifted_tao": 10**9,
+            "alpha_sold": 11 * 10**8,
+            "lifted_alpha": 10**9,
+            "collateral_returned": 3 * 10**8,
+        }
+    },
 }
 
 GENESIS_HASH = "0x" + "00" * 32
 
 
+def _freeze(value: Any) -> Any:
+    """Hashable stand-in for a storage key part; enum keys arrive as dicts."""
+    if isinstance(value, dict):
+        return tuple((k, _freeze(v)) for k, v in value.items())
+    if isinstance(value, list):
+        return tuple(_freeze(v) for v in value)
+    return value
+
+
 def _key(params: Optional[list]) -> tuple:
-    return tuple(params or [])
+    return tuple(_freeze(p) for p in (params or []))
 
 
 class ComposedCall:
@@ -129,17 +257,31 @@ class FakeSubstrate:
         self.connected = False
         self.closed = False
         self.block = 100
+        self.chain_kind = "Local"
+        self.finalized = 100
         self.runtime_spec_version = 300
 
         # (module, item) -> {params-tuple: value}
         self._storage: dict[tuple[str, str], dict[tuple, Any]] = defaultdict(dict)
         # (module, item) -> value answering any key
         self._storage_defaults: dict[tuple[str, str], Any] = {}
+        # Default fixtures model the legacy deposit constants; seeding this
+        # storage item opts into the configurable runtime's metadata.
+        # The owner lock aggregates exist only in older runtimes' metadata;
+        # seeding one opts into that layout.
+        self.missing_storage = {
+            ("HashedAccounts", "HashedAccountRegistrationDeposit"),
+            ("SubtensorModule", "OwnerLock"),
+            ("SubtensorModule", "DecayingOwnerLock"),
+        }
         # (module, item) -> [(key, value)] for query_map
         self._maps: dict[tuple[str, str], list[tuple[Any, Any]]] = {}
         self._constants: dict[tuple[str, str], Any] = dict(DEFAULT_CONSTANTS)
         # (api, method) -> value, or callable(params) -> value
         self._runtime: dict[tuple[str, str], Any] = dict(DEFAULT_RUNTIME)
+        # Default fixtures model a runtime from before this method; seeding
+        # it opts into a runtime that has it.
+        self.missing_runtime = {("SubnetInfoRuntimeApi", "get_subnet_emission_weights_v2")}
 
         self.fee = Balance.from_rao(124_414)
         self.weight = {"ref_time": 1_000_000, "proof_size": 3_593}
@@ -151,6 +293,9 @@ class FakeSubstrate:
         # Results handed out by submit/submit_signed/submit_multisig, FIFO;
         # empty -> a fresh success result.
         self.pending_results: list[ExtrinsicResult] = []
+        # Receipts handed out by find_extrinsic (the decrypted inner extrinsic
+        # of a shielded submission), FIFO; empty -> a fresh success result.
+        self.inner_results: list[ExtrinsicResult] = []
         # block number -> decoded System.Events records, for event-driven waits.
         self._events: dict[int, list[dict]] = {}
 
@@ -201,14 +346,20 @@ class FakeSubstrate:
     async def block_hash(self, block: Optional[int] = None) -> str:
         return f"0x{(self.block if block is None else block):064x}"
 
+    async def chain_type(self) -> str:
+        return self.chain_kind
+
     async def block_number(self) -> int:
         return self.block
+
+    async def finalized_block_number(self) -> int:
+        return self.finalized
 
     async def block_time(self) -> float:
         # Same derivation as production: the chain's Aura.SlotDuration constant.
         return int(await self.constant("Aura", "SlotDuration")) / 1000.0
 
-    async def spec_version(self) -> int:
+    async def spec_version(self, block_hash: Optional[str] = None) -> int:
         return self.runtime_spec_version
 
     async def get_block(
@@ -235,7 +386,34 @@ class FakeSubstrate:
             return entries[key]
         if item in self._storage_defaults:
             return self._storage_defaults[item]
+        if item in self.missing_storage:
+            raise StorageFunctionNotFound(f"{module}.{storage_function}")
         return DEFAULT_STORAGE.get(item)
+
+    async def storage_exists(
+        self,
+        module: str,
+        storage_function: str,
+        params: Optional[list] = None,
+        block_hash: Optional[str] = None,
+    ) -> bool:
+        item = (module, storage_function)
+        if item in self.missing_storage:
+            raise StorageFunctionNotFound(f"{module}.{storage_function}")
+        return self._storage.get(item, {}).get(_key(params)) is not None
+
+    async def map_has_entries(
+        self,
+        module: str,
+        storage_function: str,
+        params: list,
+        block_hash: Optional[str] = None,
+    ) -> bool:
+        item = (module, storage_function)
+        prefix = _key(params)
+        return bool(self._maps.get(item)) or any(
+            key[: len(prefix)] == prefix for key in self._storage.get(item, {})
+        )
 
     async def query_map(
         self,
@@ -246,7 +424,22 @@ class FakeSubstrate:
     ) -> list[tuple[Any, Any]]:
         item = (module, storage_function)
         if item in self._maps:
-            return list(self._maps[item])
+            pairs = list(self._maps[item])
+            if not params:
+                return pairs
+            # Keys seeded in full are filtered by the prefix and returned without it.
+            prefix = tuple(params)
+            return [
+                (rest[0] if len(rest) == 1 else rest, value)
+                if isinstance(key, tuple)
+                and key[: len(prefix)] == prefix
+                and (rest := key[len(prefix) :])
+                else (key, value)
+                for key, value in pairs
+                if not isinstance(key, tuple)
+                or len(key) <= len(prefix)
+                or key[: len(prefix)] == prefix
+            ]
         # Seeded point entries double as map contents (single-key maps only).
         return [
             (key[0] if len(key) == 1 else key, value)
@@ -265,10 +458,12 @@ class FakeSubstrate:
     async def runtime_call(
         self, api: str, method: str, params: list, block_hash: Optional[str] = None
     ) -> Any:
+        if (api, method) not in self._runtime and (api, method) in self.missing_runtime:
+            raise RuntimeApiNotFound(f"{api}.{method}")
         value = self._runtime.get((api, method))
         return value(params) if callable(value) else value
 
-    async def constant(self, module: str, name: str) -> Any:
+    async def constant(self, module: str, name: str, block_hash: Optional[str] = None) -> Any:
         return self._constants.get((module, name))
 
     async def decode_scale(self, type_string: str, data: Any) -> Any:
@@ -295,10 +490,31 @@ class FakeSubstrate:
         module, function, params = call
         return ComposedCall(module, function, params)
 
-    async def estimate_fee(self, call, keypair) -> Balance:
+    async def estimate_fee(self, call, keypair, *, period=DEFAULT_ERA_PERIOD) -> Balance:
         return self.fee
 
-    async def estimate_weight(self, call, keypair) -> dict:
+    async def estimate_shielded_carrier_fee(
+        self, call, keypair, *, period: int, carrier_real=None, carrier_proxy_type=None
+    ) -> Balance:
+        from bittensor._transport.extrinsics import shielded_ciphertext_size
+
+        # Mirror this fake's sign_extrinsic representation without asking a signer.
+        inner = repr((call, keypair.ss58_address, self._nonces[keypair.ss58_address] + 1)).encode()
+        carrier = ComposedCall(
+            "MevShield",
+            "submit_encrypted",
+            {"ciphertext": bytes(shielded_ciphertext_size(len(inner)))},
+        )
+        if carrier_real is not None:
+            carrier = ComposedCall(
+                "Proxy",
+                "proxy",
+                {"real": carrier_real, "force_proxy_type": carrier_proxy_type, "call": carrier},
+            )
+        return await self.estimate_fee(carrier, keypair)
+
+    async def estimate_weight(self, call, keypair, *, period: Optional[int] = None) -> dict:
+        del period
         return dict(self.weight)
 
     async def account_next_index(self, address: str) -> int:
@@ -306,12 +522,75 @@ class FakeSubstrate:
 
     # -- writes -------------------------------------------------------------------
 
-    async def mev_next_key(self) -> Optional[bytes]:
-        return self.mev_key
+    async def mev_next_key(self) -> Optional[tuple[bytes, int]]:
+        return None if self.mev_key is None else (self.mev_key, self.block + 3)
 
-    async def sign_extrinsic(self, call, keypair, *, nonce: int, period: int) -> tuple[bytes, str]:
+    async def prepare_hashed_snapshot(
+        self, keypair, *, reserve_nonces=False, call=None
+    ) -> HashedSigningSnapshot:
+        from bittensor.hashed import descriptor_bytes, raw_bytes
+        from bittensor.sp_core import PQ_CRYPTO_TYPES, is_stateless_pq
+
+        if is_stateless_pq(keypair):
+            descriptor = bytes(keypair.hashed_descriptor)
+            return HashedSigningSnapshot(
+                await self.block_hash(self.finalized),
+                keypair.ss58_address,
+                keypair.crypto_type,
+                descriptor,
+                0,
+                descriptor[2:],
+                self._nonces[keypair.ss58_address],
+            )
+        registry = "MlDsaAccounts" if keypair.crypto_type in PQ_CRYPTO_TYPES else "Accounts"
+        record = await self.query("HashedAccounts", registry, [keypair.ss58_address])
+        generation = int(record["generation"]) if record else keypair.hashed_generation
+        return HashedSigningSnapshot(
+            await self.block_hash(self.finalized),
+            keypair.ss58_address,
+            keypair.crypto_type,
+            descriptor_bytes(record["descriptor"]) if record else bytes(keypair.hashed_descriptor),
+            generation,
+            raw_bytes(record["commitment"]) if record else bytes(keypair.hashed_current_commitment),
+            self._nonces[keypair.ss58_address],
+        )
+
+    async def reserve_nonce_pair(self, address: str) -> int:
+        return self._nonces[address]
+
+    def release_nonce_reservation(self, address: str, first: int, count: int) -> None:
+        pass
+
+    async def sign_extrinsic(
+        self,
+        call,
+        keypair,
+        *,
+        nonce: int,
+        period: int,
+        era_start: Optional[int] = None,
+        era_start_hash: Optional[str] = None,
+        hashed_generation_offset: int = 0,
+        expected_spec_version: int | None = None,
+        shield_nonce_reserved: bool = False,
+        hashed_signing_snapshot: Optional[HashedSigningSnapshot] = None,
+    ) -> tuple[bytes, str]:
+        if expected_spec_version is not None and expected_spec_version != self.runtime_spec_version:
+            raise ValueError("signing runtime changed")
+        if hashed_signing_snapshot is not None:
+            if self._nonces[keypair.ss58_address] != hashed_signing_snapshot.nonce:
+                raise ValueError("hashed signing snapshot has a stale nonce")
+            if nonce != hashed_signing_snapshot.nonce + hashed_generation_offset:
+                raise ValueError("hashed signing snapshot nonce does not match the inner offset")
         payload = repr((call, keypair.ss58_address, nonce)).encode()
         return payload, "0x" + payload.hex()[:64].ljust(64, "0")
+
+    async def find_extrinsic(self, extrinsic_hash: str, block_hash: str):
+        """Shielded inner receipts: pop a queued inner result, else succeed
+        immediately (the decrypted inner extrinsic lands in the carrier's block)."""
+        if self.inner_results:
+            return self.inner_results.pop(0)
+        return success_result(self.block)
 
     def _next_result(self) -> ExtrinsicResult:
         if self.pending_results:
@@ -325,10 +604,30 @@ class FakeSubstrate:
         *,
         nonce: Optional[int] = None,
         period: Optional[int] = None,
+        era_start: Optional[int] = None,
+        era_start_hash: Optional[str] = None,
+        hashed_signing_snapshot: Optional[HashedSigningSnapshot] = None,
+        shield_key_expires_at: Optional[int] = None,
+        shield_key: Optional[bytes] = None,
+        shield_nonce_reserved: bool = False,
         wait_for_inclusion: bool = True,
         wait_for_finalization: bool = True,
     ) -> ExtrinsicResult:
-        self.submissions.append((call, keypair.ss58_address, {"nonce": nonce, "period": period}))
+        options = {"nonce": nonce, "period": period}
+        if era_start is not None:
+            options["era_start"] = era_start
+        if era_start_hash is not None:
+            options["era_start_hash"] = era_start_hash
+        if shield_key_expires_at is not None:
+            options["shield_key_expires_at"] = shield_key_expires_at
+        if hashed_signing_snapshot is not None:
+            if (
+                self._nonces[keypair.ss58_address] != hashed_signing_snapshot.nonce
+                or nonce != hashed_signing_snapshot.nonce
+            ):
+                raise ValueError("hashed signing snapshot has a stale nonce")
+            options["hashed_signing_snapshot"] = hashed_signing_snapshot
+        self.submissions.append((call, keypair.ss58_address, options))
         self._nonces[keypair.ss58_address] += 1
         self.block += 1
         return self._next_result()
@@ -347,9 +646,11 @@ class FakeSubstrate:
 
     # -- multisig -------------------------------------------------------------------
 
-    def multisig_account(self, signatories: list[str], threshold: int) -> MultisigAccount:
+    def multisig_account(
+        self, signatories: list[str], threshold: int, *, account_mode="legacy"
+    ) -> MultisigAccount:
         # Real derivation — pure local crypto, no chain involved.
-        return codec_mod.multisig_account(signatories, threshold)
+        return codec_mod.multisig_account(signatories, threshold, account_mode=account_mode)
 
     async def submit_multisig(
         self,

@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from websockets.asyncio.server import serve as ws_serve
+from websockets.exceptions import ConnectionClosed
 
 from ..extension.browser import open_bridge_page
 from ..result import BittensorError
@@ -35,6 +36,12 @@ _VAULT_HTML = _STATIC_DIR / "vault.html"
 _SPECS_PNG = _STATIC_DIR / "bittensor-chain-specs.png"
 
 logger = logging.getLogger(__name__)
+
+# Browsers speculatively open (and silently drop) TCP connections to the page's
+# port, which the websockets server logs as a full InvalidMessage traceback.
+# Route its logging to a muted logger: handshake noise is meaningless here.
+_WS_LOGGER = logging.getLogger(__name__ + ".ws")
+_WS_LOGGER.setLevel(logging.CRITICAL)
 
 
 class VaultPageError(BittensorError):
@@ -66,6 +73,7 @@ class VaultSessionServer:
             self.host,
             self.port,
             process_request=self._process_request,
+            logger=_WS_LOGGER,
         )
         self.port = self._server.sockets[0].getsockname()[1]
         logger.debug(f"vault page server listening on {self.http_url}")
@@ -153,7 +161,9 @@ class VaultSessionServer:
         self._result = asyncio.get_running_loop().create_future()
         self._pending_request = request
         if self._page_ws is not None:
-            await self._page_ws.send(json.dumps(request))
+            # A dropped tab gets the pending request again when it reconnects.
+            with contextlib.suppress(ConnectionClosed):
+                await self._page_ws.send(json.dumps(request))
         try:
             await asyncio.wait_for(self._page_connected.wait(), timeout=connect_timeout)
         except asyncio.TimeoutError:

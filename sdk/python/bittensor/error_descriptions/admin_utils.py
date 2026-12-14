@@ -15,6 +15,51 @@ DESCRIPTIONS: dict[str, str] = {
         "strictly positive so re-registration always pays a nonzero, floating burn. Lower the "
         "`lock_share` argument to at most 62258."
     ),
+    "GrandpaChangeDelayMustBeZero": (
+        "`schedule_grandpa_change` was given a nonzero `in_blocks` delay. GRANDPA authority "
+        "changes submitted through AdminUtils must activate at the end of the current block so "
+        "the authority set and its set ID remain consistent. Pass `in_blocks=0`."
+    ),
+    "InvalidPqProofOfPossession": (
+        "An authority proof of possession is malformed, uses an unsupported scheme, or does "
+        "not verify against its authority key. Supply the exact proof length for the selected "
+        "scheme (ML-DSA-44: 2,420 bytes; ML-DSA-65: 3,309 bytes; ML-DSA-87: 4,627 bytes; "
+        "SLH-DSA-SHAKE-128s: 7,856 bytes) for the matching Aura and GRANDPA authorities; "
+        "Aura and GRANDPA must use the same scheme."
+    ),
+    "IncompletePqAuthoritySet": (
+        "The proposed consensus set does not contain a registered replacement for every current "
+        "Aura authority, or its GRANDPA authority is missing. Register the complete current set "
+        "before activating the transition."
+    ),
+    "DuplicatePqAuthority": (
+        "An authority key or economic account is already registered for another authority. "
+        "Register each distinct economic account with distinct Aura and GRANDPA keys."
+    ),
+    "PqConsensusAlreadyActivated": (
+        "A consensus activation is already pending or has taken effect. Wait for the pending "
+        "transition, or cancel it before it is signaled if cancellation is still permitted."
+    ),
+    "PqAuraSlotNotInFuture": (
+        "The requested Aura activation slot is not strictly after the current slot. Choose a "
+        "future slot that gives the validators time to observe the transition."
+    ),
+    "PqGrandpaSignalNotInFuture": (
+        "The requested GRANDPA signal block is not strictly after the current block. Choose a "
+        "future block for the authority-set change."
+    ),
+    "PqConsensusChangeAlreadySignaled": (
+        "The consensus change has already been signaled or enacted and can no longer be "
+        "cancelled or replaced. Wait for the scheduled transition to complete."
+    ),
+    "PqConsensusAuthorityChangeForbidden": (
+        "Legacy authority mutation is forbidden while a post-quantum consensus change is "
+        "pending or active. Do not mix legacy authority changes with the PQ rotation."
+    ),
+    "PqGrandpaSetIdOverflow": (
+        "The next GRANDPA authority-set ID cannot be represented. The transition cannot be "
+        "scheduled with the current set ID."
+    ),
     "BondsMovingAverageMaxReached": (
         "A subnet owner called `sudo_set_bonds_moving_average` with a value above 975000, the "
         "cap for owner-set values; root is exempt. Lower the `bonds_moving_average` argument or "
@@ -55,13 +100,14 @@ DESCRIPTIONS: dict[str, str] = {
     ),
     "NotPermittedOnRootSubnet": (
         "An admin-utils call that only applies to regular subnets (burn half-life, burn "
-        "increase multiplier, owner-cut flags, or the subnet emission toggle) was targeted at "
-        "the root network. Check that the `netuid` argument is not the root netuid 0."
+        "increase multiplier, owner-cut flags, the subnet emission toggle, or `gamma_enabled`) "
+        "was targeted at the root network. Check that the `netuid` argument is not the root "
+        "netuid 0."
     ),
     "POWRegistrationDisabled": (
-        "`sudo_set_network_pow_registration_allowed` unconditionally fails because "
-        "proof-of-work registration is deprecated and its toggle can no longer be changed. "
-        "Nothing to check; the call is permanently disabled."
+        "This legacy error is retained for older runtimes that disabled PoW registration. "
+        "Upgraded runtimes let the subnet owner enable network_pow_registration_allowed; "
+        "general registration must also be enabled. Root does not accept PoW registration."
     ),
     "SubnetDoesNotExist": (
         "The admin-utils call targets a netuid with no registered subnet. Verify the `netuid` "

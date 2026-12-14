@@ -1,5 +1,6 @@
 #![allow(
     unused,
+    clippy::arithmetic_side_effects,
     clippy::expect_used,
     clippy::indexing_slicing,
     clippy::panic,
@@ -7,19 +8,182 @@
 )]
 
 use super::mock::*;
+use crate::migrations::migrate_alpha_v2::retired::{Alpha, TotalHotkeyShares};
+use crate::migrations::migrate_one_lock_bucket_per_hotkey::deprecated::{
+    DecayingOwnerLock, OwnerLock,
+};
 use crate::staking::lock::LockState;
 use crate::*;
 use alloc::collections::BTreeMap;
 use approx::{assert_abs_diff_eq, assert_relative_eq};
 use codec::{Decode, Encode};
 use frame_support::{
-    StorageHasher, Twox64Concat, assert_ok,
+    StorageHasher, Twox64Concat, assert_err, assert_ok,
     storage::unhashed::{get, get_raw, put, put_raw},
     storage_alias,
     traits::{Currency, Hooks, StorageInstance, StoredMap, fungible::Inspect},
     weights::Weight,
 };
 use safe_math::SafeDiv;
+
+#[test]
+fn test_restore_staking_hotkeys_is_bounded_and_preserves_live_changes() {
+    use crate::migrations::migrate_restore_staking_hotkeys::{
+        MIGRATION_NAME, StakingHotkeysRestoreMigration, continue_restore, kickoff,
+    };
+
+    new_test_ext(1).execute_with(|| {
+        let coldkey = U256::from(100);
+        let existing = U256::from(200);
+        let missing = U256::from(201);
+        let fractional = U256::from(202);
+        let watermark_only = U256::from(203);
+        let unrelated = U256::from(204);
+        let zero_watermark = U256::from(205);
+        let netuid = NetUid::from(1);
+        StakingHotkeys::<Test>::insert(coldkey, vec![existing]);
+        for subnet in [netuid, NetUid::from(2)] {
+            AlphaV2::<Test>::insert(
+                (missing, coldkey, subnet),
+                share_pool::SafeFloat::from(7_u64),
+            );
+        }
+        // Keep even stored-zero and retired rows discoverable, matching the
+        // fixed removal predicate; zero-valued quotes are not grounds to omit them.
+        AlphaV2::<Test>::insert((fractional, coldkey, netuid), share_pool::SafeFloat::zero());
+        AlphaSharePoolEpoch::<Test>::insert(fractional, netuid, 1);
+        BasketClaimed::<Test>::insert(watermark_only, coldkey, -7);
+        BasketClaimed::<Test>::insert(zero_watermark, coldkey, 0);
+        let shares_before: Vec<_> = AlphaV2::<Test>::iter().collect();
+
+        kickoff::<Test>();
+        let start = StakingHotkeysRestoreMigration::<Test>::get().unwrap();
+        assert_eq!(continue_restore::<Test>(Weight::zero()), Weight::zero());
+        assert_eq!(
+            StakingHotkeysRestoreMigration::<Test>::get().unwrap(),
+            start
+        );
+        // Enough to peek, but not rewrite a vector: no relationship is skipped.
+        let small = <Test as Config>::DbWeight::get().reads_writes(4, 2);
+        assert!(continue_restore::<Test>(small).all_lte(small));
+        assert_eq!(
+            StakingHotkeysRestoreMigration::<Test>::get().unwrap().after,
+            None
+        );
+        kickoff::<Test>();
+        assert_eq!(
+            StakingHotkeysRestoreMigration::<Test>::get().unwrap().after,
+            None
+        );
+
+        let limit = <Test as Config>::DbWeight::get().reads_writes(70, 4);
+        let mut passes = 0;
+        while !HasMigrationRun::<Test>::get(MIGRATION_NAME) {
+            assert!(continue_restore::<Test>(limit).all_lte(limit));
+            // A normal deposit/index update between batches must survive repair.
+            StakingHotkeys::<Test>::mutate(coldkey, |hotkeys| {
+                if !hotkeys.contains(&unrelated) {
+                    hotkeys.push(unrelated);
+                }
+            });
+            passes += 1;
+            assert!(passes < 20);
+        }
+        assert!(passes > 1);
+        let hotkeys = StakingHotkeys::<Test>::get(coldkey);
+        for hotkey in [existing, missing, fractional, watermark_only, unrelated] {
+            assert_eq!(hotkeys.iter().filter(|key| **key == hotkey).count(), 1);
+        }
+        assert!(!hotkeys.contains(&zero_watermark));
+        assert_eq!(AlphaV2::<Test>::iter().collect::<Vec<_>>(), shares_before);
+        assert_eq!(BasketClaimed::<Test>::get(watermark_only, coldkey), -7);
+        let finished = StakingHotkeysRestoreMigration::<Test>::get().unwrap();
+        assert_eq!(finished.phase, 2);
+        assert_eq!(finished.restored, 3);
+        kickoff::<Test>();
+        continue_restore::<Test>(Weight::MAX);
+        assert_eq!(
+            StakingHotkeysRestoreMigration::<Test>::get().unwrap(),
+            finished
+        );
+    });
+}
+
+// PROTECTED_REGRESSION: restore staking hotkeys repairs positions at admission cap; changes require explicit human approval.
+#[test]
+fn test_restore_staking_hotkeys_repairs_positions_at_admission_cap() {
+    use crate::migrations::migrate_restore_staking_hotkeys::{
+        MIGRATION_NAME, continue_restore, kickoff,
+    };
+
+    new_test_ext(1).execute_with(|| {
+        let coldkey = U256::from(9000);
+        let missing = U256::from(9001);
+        let full: Vec<_> = (0..MAX_STAKING_HOTKEYS).map(U256::from).collect();
+        StakingHotkeys::<Test>::insert(coldkey, full.clone());
+        AlphaV2::<Test>::insert(
+            (missing, coldkey, NetUid::from(1)),
+            share_pool::SafeFloat::from(1_u64),
+        );
+        kickoff::<Test>();
+        continue_restore::<Test>(Weight::MAX);
+        let repaired = StakingHotkeys::<Test>::get(coldkey);
+        assert_eq!(&repaired[..full.len()], full.as_slice());
+        assert_eq!(repaired.last(), Some(&missing));
+        assert!(HasMigrationRun::<Test>::get(MIGRATION_NAME));
+    });
+}
+
+#[test]
+fn test_restore_staking_hotkeys_waits_for_destructive_cleanup() {
+    use crate::migrations::migrate_restore_staking_hotkeys::kickoff;
+
+    new_test_ext(1).execute_with(|| {
+        let coldkey = U256::from(100);
+        let hotkey = U256::from(200);
+        AlphaV2::<Test>::insert(
+            (hotkey, coldkey, NetUid::from(1)),
+            share_pool::SafeFloat::from(1_u64),
+        );
+        kickoff::<Test>();
+        HasMigrationRun::<Test>::insert(b"migrate_storage_bloat_v3".to_vec(), true);
+        SubtensorModule::on_idle(1, Weight::MAX);
+        assert!(!StakingHotkeys::<Test>::get(coldkey).contains(&hotkey));
+        HasMigrationRun::<Test>::insert(
+            crate::migrations::migrate_cleanup_staking_hotkeys::MIGRATION_NAME,
+            true,
+        );
+        SubtensorModule::on_idle(2, Weight::MAX);
+        assert!(StakingHotkeys::<Test>::get(coldkey).contains(&hotkey));
+    });
+}
+
+// PROTECTED_REGRESSION: staking hotkeys retains zero quote that later receives dividends; changes require explicit human approval.
+#[test]
+fn test_staking_hotkeys_retains_zero_quote_that_later_receives_dividends() {
+    new_test_ext(1).execute_with(|| {
+        let coldkey = U256::from(100);
+        let hotkey = U256::from(200);
+        let netuid = NetUid::from(1);
+        StakingHotkeys::<Test>::insert(coldkey, vec![hotkey]);
+        AlphaV2::<Test>::insert(
+            (hotkey, coldkey, netuid),
+            share_pool::SafeFloat::from(1_u64),
+        );
+        TotalHotkeySharesV2::<Test>::insert(hotkey, netuid, share_pool::SafeFloat::from(1_u64));
+        assert_eq!(
+            SubtensorModule::get_stake_for_hotkey_and_coldkey_on_subnet(&hotkey, &coldkey, netuid),
+            AlphaBalance::ZERO,
+        );
+        SubtensorModule::maybe_remove_staking_hotkey(&hotkey, &coldkey);
+        SubtensorModule::increase_stake_for_hotkey_on_subnet(&hotkey, netuid, 100_u64.into());
+        assert_eq!(
+            SubtensorModule::get_stake_for_hotkey_and_coldkey_on_subnet(&hotkey, &coldkey, netuid),
+            100_u64.into(),
+        );
+        assert_eq!(StakingHotkeys::<Test>::get(coldkey), vec![hotkey]);
+    });
+}
 
 use crate::migrations::migrate_coldkey_swap_scheduled_to_announcements::deprecated as coldkey_swap_deprecated;
 use crate::migrations::migrate_storage;
@@ -188,6 +352,79 @@ fn test_migrate_tao_in_refund_deployment_block() {
         crate::migrations::migrate_tao_in_refund_deployment_block::migrate_tao_in_refund_deployment_block::<Test>();
 
         assert_eq!(TaoInRefundDeploymentBlock::<Test>::get(), deployment_block);
+    });
+}
+
+#[test]
+fn test_migrate_drop_gamma_spenders() {
+    new_test_ext(1).execute_with(|| {
+        let netuid = NetUid::from(1);
+        let (coldkey, hotkey, spender) = (U256::from(1), U256::from(2), U256::from(3));
+        let balance = subtensor_runtime_common::GammaBalance::from(7_u64);
+        let daily_spend_cap = Some(GammaDailySpendCap {
+            cap: MIN_GAMMA_AMOUNT.into(),
+            bucket: (3_u64.into(), 9),
+        });
+        let paused = Some(GammaDailySpendCap {
+            cap: 0_u64.into(),
+            bucket: (0_u64.into(), System::block_number()),
+        });
+        let (owner_coldkey, owner_hotkey) = (U256::from(4), U256::from(5));
+        SubnetOwner::<Test>::insert(netuid, owner_coldkey);
+        SubnetOwnerHotkey::<Test>::insert(netuid, owner_hotkey);
+        let small = Some(GammaDailySpendCap {
+            cap: (MIN_GAMMA_AMOUNT - 1).into(),
+            bucket: (3_u64.into(), 9),
+        });
+        // (coldkey, hotkey, cap before, cap after)
+        let others = [
+            (owner_coldkey, owner_hotkey, None, paused),
+            (coldkey, U256::from(6), None, None),
+            (coldkey, U256::from(7), small, paused),
+            (coldkey, U256::from(8), paused, paused),
+        ];
+        for (coldkey, hotkey, cap, _) in others {
+            put(
+                &GammaDeposits::<Test>::hashed_key_for(netuid, hotkey),
+                &(coldkey, spender, balance, cap),
+            );
+        }
+        let service = ServiceInfo {
+            url: frame_support::BoundedVec::truncate_from(b"https://example.com".to_vec()),
+        };
+        put(
+            &GammaDeposits::<Test>::hashed_key_for(netuid, hotkey),
+            &(coldkey, spender, balance, daily_spend_cap),
+        );
+        put(
+            &Services::<Test>::hashed_key_for(netuid, hotkey),
+            &(&service.url, spender),
+        );
+
+        crate::migrations::migrate_drop_gamma_spenders::migrate_drop_gamma_spenders::<Test>();
+
+        assert_eq!(
+            GammaDeposits::<Test>::get(netuid, hotkey),
+            Some(GammaDeposit {
+                coldkey,
+                balance,
+                daily_spend_cap,
+            })
+        );
+        for (coldkey, hotkey, _, daily_spend_cap) in others {
+            assert_eq!(
+                GammaDeposits::<Test>::get(netuid, hotkey),
+                Some(GammaDeposit {
+                    coldkey,
+                    balance,
+                    daily_spend_cap,
+                })
+            );
+        }
+        assert_eq!(Services::<Test>::get(netuid, hotkey), Some(service));
+        assert!(HasMigrationRun::<Test>::get(
+            b"migrate_drop_gamma_spenders".to_vec()
+        ));
     });
 }
 
@@ -1619,6 +1856,7 @@ fn test_migrate_populate_locking_coldkeys_removes_dust_from_aggregate() {
     });
 }
 
+// PROTECTED_REGRESSION: migrate fix staking hot keys; changes require explicit human approval.
 #[test]
 fn test_migrate_fix_staking_hot_keys() {
     new_test_ext(1).execute_with(|| {
@@ -1692,6 +1930,293 @@ fn test_migrate_fix_root_subnet_tao() {
             SubnetTAO::<Test>::get(NetUid::ROOT),
             expected_total_stake.into()
         );
+    });
+}
+
+// Root pot reconciliation: holdings on netuid 0 exceed SubnetTAO[0] (and the root subnet
+// account) by a legacy dividend that skipped the counters. The last root unstaker is stuck
+// until the migration mints the exact shortfall into the pot and lifts the counters.
+// SKIP_WASM_BUILD=1 cargo test --package pallet-subtensor --lib -- tests::migration::test_migrate_fix_root_pot_shortfall --exact --show-output
+// PROTECTED_REGRESSION: migrate fix root pot shortfall; changes require explicit human approval.
+#[test]
+fn test_migrate_fix_root_pot_shortfall() {
+    use crate::migrations::migrate_fix_root_pot_shortfall::{
+        MIGRATION_NAME, migrate_fix_root_pot_shortfall,
+    };
+    use crate::migrations::migrate_total_alpha_staked::{
+        TotalAlphaStakedMigration, TotalAlphaStakedProgress,
+    };
+
+    new_test_ext(1).execute_with(|| {
+        const TAO: u64 = 1_000_000_000;
+        let owner_coldkey = U256::from(1001);
+        let hotkey = U256::from(1002);
+        let staker_a = U256::from(1003);
+        let staker_b = U256::from(1004);
+        add_network(NetUid::ROOT, 10, 0);
+        let _netuid = add_dynamic_network(&hotkey, &owner_coldkey);
+        let root_pot = SubtensorModule::get_subnet_account_id(NetUid::ROOT).expect("root pot");
+
+        let root_holdings = || {
+            TotalHotkeyAlpha::<Test>::iter().fold(0_u64, |acc, (_, netuid, alpha)| {
+                if netuid.is_root() {
+                    acc.saturating_add(alpha.to_u64())
+                } else {
+                    acc
+                }
+            })
+        };
+        let root_stake_of = |coldkey: &U256| {
+            SubtensorModule::get_stake_for_hotkey_and_coldkey_on_subnet(
+                &hotkey,
+                coldkey,
+                NetUid::ROOT,
+            )
+            .to_u64()
+        };
+
+        let stake_a = 1_000 * TAO;
+        let stake_b = 300 * TAO;
+        add_balance_to_coldkey_account(&staker_a, TaoBalance::from(stake_a + TAO));
+        add_balance_to_coldkey_account(&staker_b, TaoBalance::from(stake_b + TAO));
+        assert_ok!(SubtensorModule::add_stake(
+            RuntimeOrigin::signed(staker_a),
+            hotkey,
+            NetUid::ROOT,
+            stake_a.into()
+        ));
+        assert_ok!(SubtensorModule::add_stake(
+            RuntimeOrigin::signed(staker_b),
+            hotkey,
+            NetUid::ROOT,
+            stake_b.into()
+        ));
+        assert_eq!(
+            SubnetTAO::<Test>::get(NetUid::ROOT).to_u64(),
+            root_holdings()
+        );
+        assert_eq!(
+            SubtensorModule::get_coldkey_balance(&root_pot).to_u64(),
+            root_holdings()
+        );
+
+        // Inject the historical gap: holdings credited, no TAO moved, counters untouched.
+        let gap = 172 * TAO;
+        SubtensorModule::increase_stake_for_hotkey_and_coldkey_on_subnet(
+            &hotkey,
+            &staker_a,
+            NetUid::ROOT,
+            gap.into(),
+        );
+        assert_eq!(
+            root_holdings() - SubnetTAO::<Test>::get(NetUid::ROOT).to_u64(),
+            gap
+        );
+
+        // A exits first; the pot still covers it with B's TAO. B is then stuck.
+        assert_ok!(SubtensorModule::remove_stake(
+            RuntimeOrigin::signed(staker_a),
+            hotkey,
+            NetUid::ROOT,
+            root_stake_of(&staker_a).into()
+        ));
+        assert_eq!(root_holdings(), stake_b);
+        assert_eq!(
+            SubtensorModule::get_coldkey_balance(&root_pot).to_u64(),
+            stake_b - gap
+        );
+        frame_support::assert_err_ignore_postinfo!(
+            SubtensorModule::remove_stake(
+                RuntimeOrigin::signed(staker_b),
+                hotkey,
+                NetUid::ROOT,
+                stake_b.into()
+            ),
+            Error::<Test>::InsufficientTaoBalance
+        );
+
+        let total_issuance_before = TotalIssuance::<Test>::get().to_u64();
+        let balances_issuance_before = <Test as crate::Config>::Currency::total_issuance().to_u64();
+        let total_stake_before = TotalStake::<Test>::get().to_u64();
+        let alpha_out_before = SubnetAlphaOut::<Test>::get(NetUid::ROOT);
+        assert!(!HasMigrationRun::<Test>::get(MIGRATION_NAME.to_vec()));
+
+        // The migration reads the live O(1) aggregate, which tracks the per-hotkey map.
+        assert_eq!(
+            TotalAlphaStaked::<Test>::get(NetUid::ROOT).to_u64(),
+            root_holdings()
+        );
+
+        // While the aggregate backfill is still running the migration defers: nothing is
+        // minted and the marker stays unset so it retries at the next upgrade.
+        TotalAlphaStakedMigration::<Test>::put(TotalAlphaStakedProgress { cursor: Vec::new() });
+        migrate_fix_root_pot_shortfall::<Test>();
+        assert!(!HasMigrationRun::<Test>::get(MIGRATION_NAME.to_vec()));
+        assert_eq!(TotalIssuance::<Test>::get().to_u64(), total_issuance_before);
+        assert_eq!(
+            SubtensorModule::get_coldkey_balance(&root_pot).to_u64(),
+            stake_b - gap
+        );
+        TotalAlphaStakedMigration::<Test>::kill();
+
+        let weight = migrate_fix_root_pot_shortfall::<Test>();
+        assert!(!weight.is_zero());
+        assert!(HasMigrationRun::<Test>::get(MIGRATION_NAME.to_vec()));
+
+        // Counter and pot both match holdings again; the gap was minted, not moved.
+        assert_eq!(
+            SubnetTAO::<Test>::get(NetUid::ROOT).to_u64(),
+            root_holdings()
+        );
+        assert_eq!(
+            SubtensorModule::get_coldkey_balance(&root_pot).to_u64(),
+            root_holdings()
+        );
+        assert_eq!(
+            TotalIssuance::<Test>::get().to_u64(),
+            total_issuance_before + gap
+        );
+        assert_eq!(
+            <Test as crate::Config>::Currency::total_issuance().to_u64(),
+            balances_issuance_before + gap
+        );
+        assert_eq!(TotalStake::<Test>::get().to_u64(), total_stake_before + gap);
+        assert_eq!(SubnetAlphaOut::<Test>::get(NetUid::ROOT), alpha_out_before);
+
+        // Running again changes nothing.
+        let rerun_weight = migrate_fix_root_pot_shortfall::<Test>();
+        assert!(rerun_weight.all_lte(weight));
+        assert_eq!(
+            SubnetTAO::<Test>::get(NetUid::ROOT).to_u64(),
+            root_holdings()
+        );
+        assert_eq!(
+            TotalIssuance::<Test>::get().to_u64(),
+            total_issuance_before + gap
+        );
+        assert_eq!(TotalStake::<Test>::get().to_u64(), total_stake_before + gap);
+
+        // Even without the marker a second pass finds no gap and mints nothing.
+        HasMigrationRun::<Test>::remove(MIGRATION_NAME.to_vec());
+        migrate_fix_root_pot_shortfall::<Test>();
+        assert_eq!(
+            TotalIssuance::<Test>::get().to_u64(),
+            total_issuance_before + gap
+        );
+        assert_eq!(
+            SubtensorModule::get_coldkey_balance(&root_pot).to_u64(),
+            root_holdings()
+        );
+
+        // The last root staker can now exit in full.
+        let b_balance_before = SubtensorModule::get_coldkey_balance(&staker_b).to_u64();
+        assert_ok!(SubtensorModule::remove_stake(
+            RuntimeOrigin::signed(staker_b),
+            hotkey,
+            NetUid::ROOT,
+            stake_b.into()
+        ));
+        assert_eq!(
+            SubtensorModule::get_coldkey_balance(&staker_b).to_u64(),
+            b_balance_before + stake_b
+        );
+        assert_eq!(root_holdings(), 0);
+        assert_eq!(SubnetTAO::<Test>::get(NetUid::ROOT), TaoBalance::ZERO);
+    });
+}
+
+// Failure path: when the issuance cap allows only part of the shortfall to be minted, the
+// migration credits what it could, leaves its marker unset and finishes on the next run.
+// SKIP_WASM_BUILD=1 cargo test --package pallet-subtensor --lib -- tests::migration::test_migrate_fix_root_pot_shortfall_partial_mint_stays_pending --exact --show-output
+// PROTECTED_REGRESSION: migrate fix root pot shortfall partial mint stays pending; changes require explicit human approval.
+#[test]
+fn test_migrate_fix_root_pot_shortfall_partial_mint_stays_pending() {
+    use crate::coinbase::tao::MAX_TAO_ISSUANCE;
+    use crate::migrations::migrate_fix_root_pot_shortfall::{
+        MIGRATION_NAME, migrate_fix_root_pot_shortfall,
+    };
+
+    new_test_ext(1).execute_with(|| {
+        const TAO: u64 = 1_000_000_000;
+        let owner_coldkey = U256::from(1001);
+        let hotkey = U256::from(1002);
+        let staker = U256::from(1003);
+        let filler = U256::from(1005);
+        add_network(NetUid::ROOT, 10, 0);
+        let _netuid = add_dynamic_network(&hotkey, &owner_coldkey);
+        let root_pot = SubtensorModule::get_subnet_account_id(NetUid::ROOT).expect("root pot");
+
+        let stake = 300 * TAO;
+        add_balance_to_coldkey_account(&staker, TaoBalance::from(stake + TAO));
+        assert_ok!(SubtensorModule::add_stake(
+            RuntimeOrigin::signed(staker),
+            hotkey,
+            NetUid::ROOT,
+            stake.into()
+        ));
+        let gap = 100 * TAO;
+        SubtensorModule::increase_stake_for_hotkey_and_coldkey_on_subnet(
+            &hotkey,
+            &staker,
+            NetUid::ROOT,
+            gap.into(),
+        );
+        let pot_before = SubtensorModule::get_coldkey_balance(&root_pot).to_u64();
+        let recorded_before = SubnetTAO::<Test>::get(NetUid::ROOT).to_u64();
+
+        // Leave room for only half the gap under the 21M cap.
+        let headroom = gap / 2;
+        let issuance = <Test as crate::Config>::Currency::total_issuance().to_u64();
+        assert_ok!(Balances::force_set_balance(
+            RuntimeOrigin::root(),
+            filler,
+            TaoBalance::from(MAX_TAO_ISSUANCE - issuance - headroom),
+        ));
+
+        migrate_fix_root_pot_shortfall::<Test>();
+        assert!(
+            !HasMigrationRun::<Test>::get(MIGRATION_NAME.to_vec()),
+            "a partial mint must leave the migration pending"
+        );
+        assert_eq!(
+            SubtensorModule::get_coldkey_balance(&root_pot).to_u64(),
+            pot_before + headroom
+        );
+        assert_eq!(
+            SubnetTAO::<Test>::get(NetUid::ROOT).to_u64(),
+            recorded_before + headroom
+        );
+        assert_eq!(
+            <Test as crate::Config>::Currency::total_issuance().to_u64(),
+            MAX_TAO_ISSUANCE
+        );
+
+        // Free the cap; the retry mints exactly the remaining half and completes.
+        assert_ok!(Balances::force_set_balance(
+            RuntimeOrigin::root(),
+            filler,
+            TaoBalance::ZERO
+        ));
+        migrate_fix_root_pot_shortfall::<Test>();
+        assert!(HasMigrationRun::<Test>::get(MIGRATION_NAME.to_vec()));
+        assert_eq!(
+            SubtensorModule::get_coldkey_balance(&root_pot).to_u64(),
+            pot_before + gap
+        );
+        assert_eq!(
+            SubnetTAO::<Test>::get(NetUid::ROOT).to_u64(),
+            recorded_before + gap
+        );
+        assert_eq!(
+            SubnetTAO::<Test>::get(NetUid::ROOT),
+            TotalAlphaStaked::<Test>::get(NetUid::ROOT).to_u64().into()
+        );
+        assert_ok!(SubtensorModule::remove_stake(
+            RuntimeOrigin::signed(staker),
+            hotkey,
+            NetUid::ROOT,
+            (stake + gap).into()
+        ));
     });
 }
 
@@ -2871,9 +3396,10 @@ fn test_migrate_kappa_map_to_default() {
 }
 
 #[test]
-fn test_migrate_clear_root_basket_weights() {
+fn test_migrate_remove_root_weights() {
+    use crate::migrations::migrate_remove_root_weights::{migrate_remove_root_weights, retired};
     new_test_ext(1).execute_with(|| {
-        const MIG_NAME: &[u8] = b"clear_root_basket_weights_v2";
+        const MIG_NAME: &[u8] = b"remove_root_weights_v1";
         let root = NetUidStorageIndex::ROOT;
         let subnet_idx = NetUidStorageIndex::from(NetUid::from(1u16));
 
@@ -2892,38 +3418,119 @@ fn test_migrate_clear_root_basket_weights() {
         Uids::<Test>::insert(NetUid::ROOT, hotkey_b, uid_b);
         Keys::<Test>::insert(NetUid::ROOT, uid_b, hotkey_b);
 
-        // Legacy root vectors (including a superseded balanced 1/n seed) — must be wiped.
+        // Pre-upgrade state: stored root basket vectors, the open setter gate, and a
+        // governance-tuned concentration cap under the retired per-netuid map (plus an
+        // inert non-root entry).
         Weights::<Test>::insert(root, uid_a, vec![(1u16, u16::MAX), (2u16, 32768)]);
         Weights::<Test>::insert(
             root,
             uid_b,
-            vec![(u16::from(netuid_a), u16::MAX), (u16::from(netuid_b), u16::MAX)],
+            vec![
+                (u16::from(netuid_a), u16::MAX),
+                (u16::from(netuid_b), u16::MAX),
+            ],
         );
         // Non-root subnet weights must be left alone.
         Weights::<Test>::insert(subnet_idx, 0u16, vec![(1u16, 1000)]);
+        retired::RootWeightSettingEnabled::<Test>::put(true);
+        retired::RootWeightsCap::<Test>::insert(NetUid::ROOT, 21846u16);
+        retired::RootWeightsCap::<Test>::insert(netuid_a, 7u16);
+        assert_eq!(
+            crate::BasketConcentrationCap::<Test>::get(),
+            crate::DEFAULT_BASKET_CONCENTRATION_CAP
+        );
 
         assert!(!HasMigrationRun::<Test>::get(MIG_NAME.to_vec()));
 
-        let w = crate::migrations::migrate_clear_root_basket_weights::migrate_clear_root_basket_weights::<Test>();
+        let w = migrate_remove_root_weights::<Test>();
         assert!(!w.is_zero());
         assert!(HasMigrationRun::<Test>::get(MIG_NAME.to_vec()));
 
-        // Clear-only: no vector is seeded in place of the wiped ones — an empty stored
-        // vector resolves at runtime to balanced 1/n over every live non-root subnet.
+        // Every root vector is gone and nothing is seeded in its place: funds have no
+        // target composition.
         assert!(Weights::<Test>::get(root, uid_a).is_empty());
         assert!(Weights::<Test>::get(root, uid_b).is_empty());
+        assert_eq!(Weights::<Test>::iter_prefix(root).count(), 0);
         assert_eq!(
             Weights::<Test>::get(subnet_idx, 0u16),
             vec![(1u16, 1000)],
             "subnet weights must be untouched"
         );
+        // The gate is killed and the cap carried over to its new home; the retired map
+        // is emptied.
+        assert!(!retired::RootWeightSettingEnabled::<Test>::exists());
+        assert_eq!(crate::BasketConcentrationCap::<Test>::get(), 21846u16);
+        assert_eq!(retired::RootWeightsCap::<Test>::iter().count(), 0);
 
-        // Idempotent: a vector set after the migration ran survives a re-run.
-        let curated = vec![(u16::from(netuid_a), u16::MAX)];
-        Weights::<Test>::insert(root, uid_a, curated.clone());
-        let w2 = crate::migrations::migrate_clear_root_basket_weights::migrate_clear_root_basket_weights::<Test>();
-        assert_eq!(Weights::<Test>::get(root, uid_a), curated);
+        // Idempotent: a re-run neither re-clears nor clobbers later governance changes.
+        crate::BasketConcentrationCap::<Test>::put(1234u16);
+        let w2 = migrate_remove_root_weights::<Test>();
+        assert_eq!(crate::BasketConcentrationCap::<Test>::get(), 1234u16);
         assert!(w2.ref_time() <= w.ref_time());
+    });
+}
+
+/// A chain that never tuned the cap keeps the default after the move.
+#[test]
+fn test_migrate_remove_root_weights_keeps_default_cap() {
+    use crate::migrations::migrate_remove_root_weights::{migrate_remove_root_weights, retired};
+    new_test_ext(1).execute_with(|| {
+        assert!(retired::RootWeightsCap::<Test>::get(NetUid::ROOT).is_none());
+        let _ = migrate_remove_root_weights::<Test>();
+        assert_eq!(
+            crate::BasketConcentrationCap::<Test>::get(),
+            crate::DEFAULT_BASKET_CONCENTRATION_CAP
+        );
+    });
+}
+
+#[test]
+fn test_migrate_tune_root_registration() {
+    new_test_ext(1).execute_with(|| {
+        use crate::migrations::migrate_tune_root_registration::{
+            MIGRATION_NAME, ROOT_IMMUNITY_PERIOD, ROOT_MAX_REGISTRATIONS_PER_BLOCK,
+            ROOT_MIN_BURN_RAO, ROOT_TARGET_REGISTRATIONS_PER_INTERVAL,
+        };
+
+        crate::ImmunityPeriod::<Test>::insert(NetUid::ROOT, 4096u16);
+        crate::MaxRegistrationsPerBlock::<Test>::insert(NetUid::ROOT, 64u16);
+        crate::TargetRegistrationsPerInterval::<Test>::insert(NetUid::ROOT, 64u16);
+        crate::MinBurn::<Test>::insert(NetUid::ROOT, TaoBalance::from(500_000u64));
+        crate::Burn::<Test>::insert(NetUid::ROOT, TaoBalance::from(500_000u64));
+        assert!(!HasMigrationRun::<Test>::get(MIGRATION_NAME.to_vec()));
+
+        let w = crate::migrations::migrate_tune_root_registration::migrate_tune_root_registration::<
+            Test,
+        >();
+        assert!(!w.is_zero());
+        assert!(HasMigrationRun::<Test>::get(MIGRATION_NAME.to_vec()));
+        assert_eq!(
+            crate::ImmunityPeriod::<Test>::get(NetUid::ROOT),
+            ROOT_IMMUNITY_PERIOD
+        );
+        assert_eq!(
+            crate::MaxRegistrationsPerBlock::<Test>::get(NetUid::ROOT),
+            ROOT_MAX_REGISTRATIONS_PER_BLOCK
+        );
+        assert_eq!(
+            crate::TargetRegistrationsPerInterval::<Test>::get(NetUid::ROOT),
+            ROOT_TARGET_REGISTRATIONS_PER_INTERVAL
+        );
+        assert_eq!(
+            crate::MinBurn::<Test>::get(NetUid::ROOT),
+            ROOT_MIN_BURN_RAO.into()
+        );
+        assert_eq!(
+            crate::Burn::<Test>::get(NetUid::ROOT),
+            ROOT_MIN_BURN_RAO.into()
+        );
+
+        crate::ImmunityPeriod::<Test>::insert(NetUid::ROOT, 1u16);
+        let w2 = crate::migrations::migrate_tune_root_registration::migrate_tune_root_registration::<
+            Test,
+        >();
+        assert!(w2.ref_time() <= w.ref_time());
+        assert_eq!(crate::ImmunityPeriod::<Test>::get(NetUid::ROOT), 1u16);
     });
 }
 
@@ -4758,6 +5365,7 @@ fn decode_account_id32_test(ss58_string: &str) -> U256 {
 }
 
 // SKIP_WASM_BUILD=1 RUST_LOG=debug cargo test --package pallet-subtensor --lib -- tests::migration::test_migrate_fix_root_claimed_overclaim --exact --nocapture
+// PROTECTED_REGRESSION: migrate fix root claimed overclaim; changes require explicit human approval.
 #[test]
 fn test_migrate_fix_root_claimed_overclaim() {
     use crate::migrations::migrate_fix_root_claimed_overclaim::*;
@@ -5104,6 +5712,73 @@ fn test_migrate_reset_tnet_conviction_locks() {
             1,
             "migration must not run more than once"
         );
+    });
+}
+
+#[test]
+fn test_migrate_one_lock_bucket_per_hotkey() {
+    new_test_ext(1).execute_with(|| {
+        const MIGRATION_NAME: &[u8] = b"migrate_one_lock_bucket_per_hotkey";
+
+        let owner_hotkey = U256::from(2001);
+        let other_hotkey = U256::from(2002);
+        let perpetual_coldkey = U256::from(1002);
+        let decaying_coldkey = U256::from(1003);
+        let other_coldkey = U256::from(1004);
+        let netuid = add_dynamic_network(&owner_hotkey, &U256::from(1001));
+        let now = SubtensorModule::get_current_block_as_u64();
+        let lock = |mass: u64, conviction: u64| LockState {
+            locked_mass: AlphaBalance::from(mass),
+            conviction: U64F64::from_num(conviction),
+            last_update: now,
+        };
+
+        // Two locks to the owner hotkey and one to another hotkey.
+        DecayingLock::<Test>::insert(perpetual_coldkey, netuid, false);
+        Lock::<Test>::insert(
+            (perpetual_coldkey, netuid, owner_hotkey),
+            lock(1_000, 1_000),
+        );
+        Lock::<Test>::insert((decaying_coldkey, netuid, owner_hotkey), lock(2_000, 2_000));
+        Lock::<Test>::insert((other_coldkey, netuid, other_hotkey), lock(4_000, 500));
+
+        // The perpetual lock to the owner hotkey is counted in both of its former buckets.
+        HotkeyLock::<Test>::insert(netuid, owner_hotkey, lock(1_000, 700));
+        OwnerLock::<Test>::insert(netuid, lock(1_000, 1_000));
+        // The other hotkey was the owner hotkey: its lock is counted only in the owner bucket.
+        DecayingOwnerLock::<Test>::insert(netuid, lock(6_000, 6_000));
+
+        let weight = crate::migrations::migrate_one_lock_bucket_per_hotkey::migrate_one_lock_bucket_per_hotkey::<Test>();
+
+        assert!(!weight.is_zero(), "migration weight should be non-zero");
+        assert!(HasMigrationRun::<Test>::get(MIGRATION_NAME.to_vec()));
+        assert_eq!(OwnerLock::<Test>::iter().count(), 0);
+        assert_eq!(DecayingOwnerLock::<Test>::iter().count(), 0);
+        assert_eq!(
+            HotkeyLock::<Test>::get(netuid, owner_hotkey),
+            Some(lock(1_000, 1_000))
+        );
+        assert_eq!(
+            DecayingHotkeyLock::<Test>::get(netuid, owner_hotkey),
+            Some(lock(2_000, 2_000))
+        );
+        assert_eq!(HotkeyLock::<Test>::get(netuid, other_hotkey), None);
+        assert_eq!(
+            DecayingHotkeyLock::<Test>::get(netuid, other_hotkey),
+            Some(lock(4_000, 500))
+        );
+        assert_eq!(
+            SubtensorModule::hotkey_conviction(&owner_hotkey, netuid),
+            U64F64::from_num(3_000)
+        );
+
+        HotkeyLock::<Test>::remove(netuid, owner_hotkey);
+        assert_eq!(
+            crate::migrations::migrate_one_lock_bucket_per_hotkey::migrate_one_lock_bucket_per_hotkey::<Test>(),
+            <Test as frame_system::Config>::DbWeight::get().reads(1),
+            "second run should only read the migration flag"
+        );
+        assert!(!HotkeyLock::<Test>::contains_key(netuid, owner_hotkey));
     });
 }
 
@@ -5766,10 +6441,7 @@ fn test_migrate_seed_beta_basket_rejects_all_new_dissolution_paths() {
             .saturating_add(1);
         System::set_block_number(mature_block);
         let lock_cost = SubtensorModule::get_network_lock_cost();
-        add_balance_to_coldkey_account(
-            &coldkey,
-            lock_cost.saturating_mul(TaoBalance::from(2u64)),
-        );
+        add_balance_to_coldkey_account(&coldkey, lock_cost.saturating_mul(TaoBalance::from(2u64)));
 
         let total_networks = TotalNetworks::<Test>::get();
         let total_stake = TotalStake::<Test>::get();
@@ -5820,7 +6492,10 @@ fn test_migrate_seed_beta_basket_rejects_all_new_dissolution_paths() {
             1,
             None,
         ));
-        assert_eq!(TotalNetworks::<Test>::get(), total_networks.saturating_add(1));
+        assert_eq!(
+            TotalNetworks::<Test>::get(),
+            total_networks.saturating_add(1)
+        );
         assert_eq!(SubnetOwner::<Test>::get(NetUid::from(2)), coldkey);
     });
 }
@@ -6101,9 +6776,9 @@ fn test_migrate_seed_beta_basket_gates_live_deposits() {
             &coldkey,
             NetUid::ROOT,
         );
-        assert_eq!(
+        frame_support::assert_err_ignore_postinfo!(
             SubtensorModule::unstake_all_alpha(RuntimeOrigin::signed(coldkey), hotkey),
-            Err(Error::<Test>::BetaBasketSeedInProgress.into())
+            Error::<Test>::BetaBasketSeedInProgress
         );
         let alpha_after =
             SubtensorModule::get_stake_for_hotkey_and_coldkey_on_subnet(&hotkey, &coldkey, netuid);
@@ -6553,8 +7228,15 @@ fn test_migrate_seed_beta_basket_v2_after_v1_already_ran() {
             epsilon = 5u64
         );
         RootClaimableThreshold::<Test>::insert(NetUid::ROOT, I96F32::from_num(0));
-        SubnetTAO::<Test>::insert(netuid, TaoBalance::from(1_000_000_000_000u64));
+        let pool_tao = TaoBalance::from(1_000_000_000_000u64);
+        SubnetTAO::<Test>::insert(netuid, pool_tao);
         SubnetAlphaIn::<Test>::insert(netuid, AlphaBalance::from(1_000_000_000_000u64));
+        // Register live holdings (if not already) and accrue unlock for the claim sale.
+        let held = SubtensorModule::basket_live_escrow_alpha(&hotkey, netuid);
+        if held > 0 && crate::SubnetBasketLiveAlpha::<Test>::get(netuid) == 0 {
+            SubtensorModule::increase_basket_sell_basis(&hotkey, netuid, held);
+        }
+        SubtensorModule::accrue_subnet_cumulative_tao_emission(netuid, pool_tao);
         let root_before = SubtensorModule::get_stake_for_hotkey_and_coldkey_on_subnet(
             &hotkey,
             &coldkey,
@@ -6607,5 +7289,759 @@ fn test_migrate_reset_emission_gate_bar() {
         EmissionGateBar::<Test>::put(U64F64::from_num(0.003));
         crate::migrations::migrate_reset_emission_gate_bar::migrate_reset_emission_gate_bar::<Test>();
         assert_eq!(EmissionGateBar::<Test>::get(), U64F64::from_num(0.003));
+    });
+}
+
+#[test]
+fn test_rao_alpha_out_corrections_are_generation_safe() {
+    use crate::migrations::migrate_fix_rao_alpha_out_accounting::ALPHA_OUT_CORRECTIONS;
+
+    const RECYCLED_NETUIDS: &[u16] = &[15, 16, 26, 31, 36, 38, 40, 47, 49, 57, 58];
+
+    assert_eq!(ALPHA_OUT_CORRECTIONS.len(), 56);
+    assert!(
+        ALPHA_OUT_CORRECTIONS
+            .windows(2)
+            .all(|entries| entries[0].0 < entries[1].0),
+        "correction netuids must be unique and sorted"
+    );
+    assert!(RECYCLED_NETUIDS.iter().all(|recycled| {
+        !ALPHA_OUT_CORRECTIONS
+            .iter()
+            .any(|(netuid, _, _)| netuid == recycled)
+    }));
+    assert!(
+        ALPHA_OUT_CORRECTIONS
+            .iter()
+            .all(|&(netuid, registered_at, _)| netuid == 0 || registered_at > 0),
+        "every non-root correction must identify its subnet generation"
+    );
+    assert_eq!(
+        ALPHA_OUT_CORRECTIONS
+            .iter()
+            .map(|(_, _, correction)| u128::from(*correction))
+            .sum::<u128>(),
+        1_618_308_219_994_798
+    );
+}
+
+#[test]
+fn test_migrate_fix_rao_alpha_out_accounting() {
+    use crate::migrations::migrate_fix_rao_alpha_out_accounting::{
+        ALPHA_OUT_CORRECTIONS, MIGRATION_NAME, migrate_fix_rao_alpha_out_accounting,
+    };
+
+    new_test_ext(1).execute_with(|| {
+        let mainnet_genesis =
+            hex_literal::hex!("2f0555cc76fc2840a25a6ea3b9637146806f1f44b090c175ffde2a7e5ab36c03");
+        frame_system::BlockHash::<Test>::insert(0_u64, H256::from_slice(&mainnet_genesis));
+
+        for &(netuid, registered_at, _) in ALPHA_OUT_CORRECTIONS {
+            let netuid = NetUid::from(netuid);
+            NetworkRegisteredAt::<Test>::insert(netuid, registered_at);
+            SubnetAlphaOut::<Test>::insert(netuid, AlphaBalance::from(10_u64));
+        }
+
+        let weight = migrate_fix_rao_alpha_out_accounting::<Test>();
+        assert!(!weight.is_zero());
+        assert!(HasMigrationRun::<Test>::get(MIGRATION_NAME.to_vec()));
+        for &(netuid, _, correction) in ALPHA_OUT_CORRECTIONS {
+            assert_eq!(
+                SubnetAlphaOut::<Test>::get(NetUid::from(netuid)),
+                AlphaBalance::from(correction.saturating_add(10))
+            );
+        }
+
+        // The run-once guard prevents a second application.
+        migrate_fix_rao_alpha_out_accounting::<Test>();
+        for &(netuid, _, correction) in ALPHA_OUT_CORRECTIONS {
+            assert_eq!(
+                SubnetAlphaOut::<Test>::get(NetUid::from(netuid)),
+                AlphaBalance::from(correction.saturating_add(10))
+            );
+        }
+    });
+}
+
+#[test]
+fn test_migrate_fix_rao_alpha_out_accounting_skips_wrong_generation() {
+    use crate::migrations::migrate_fix_rao_alpha_out_accounting::{
+        ALPHA_OUT_CORRECTIONS, migrate_fix_rao_alpha_out_accounting,
+    };
+
+    new_test_ext(1).execute_with(|| {
+        let mainnet_genesis =
+            hex_literal::hex!("2f0555cc76fc2840a25a6ea3b9637146806f1f44b090c175ffde2a7e5ab36c03");
+        frame_system::BlockHash::<Test>::insert(0_u64, H256::from_slice(&mainnet_genesis));
+
+        for &(netuid, registered_at, _) in ALPHA_OUT_CORRECTIONS {
+            let netuid = NetUid::from(netuid);
+            NetworkRegisteredAt::<Test>::insert(netuid, registered_at);
+            SubnetAlphaOut::<Test>::insert(netuid, AlphaBalance::from(10_u64));
+        }
+
+        let (mismatched_netuid, registered_at, _) = ALPHA_OUT_CORRECTIONS[1];
+        let mismatched_netuid = NetUid::from(mismatched_netuid);
+        NetworkRegisteredAt::<Test>::insert(mismatched_netuid, registered_at.saturating_add(1));
+
+        migrate_fix_rao_alpha_out_accounting::<Test>();
+
+        assert_eq!(
+            SubnetAlphaOut::<Test>::get(mismatched_netuid),
+            AlphaBalance::from(10_u64),
+            "a correction must never be applied to a different subnet generation"
+        );
+    });
+}
+
+#[test]
+fn test_migrate_fix_rao_alpha_out_accounting_skips_non_mainnet() {
+    use crate::migrations::migrate_fix_rao_alpha_out_accounting::{
+        MIGRATION_NAME, migrate_fix_rao_alpha_out_accounting,
+    };
+
+    new_test_ext(1).execute_with(|| {
+        let netuid = NetUid::from(1_u16);
+        SubnetAlphaOut::<Test>::insert(netuid, AlphaBalance::from(10_u64));
+
+        migrate_fix_rao_alpha_out_accounting::<Test>();
+
+        assert_eq!(
+            SubnetAlphaOut::<Test>::get(netuid),
+            AlphaBalance::from(10_u64)
+        );
+        assert!(HasMigrationRun::<Test>::get(MIGRATION_NAME.to_vec()));
+    });
+}
+
+#[test]
+fn test_migrate_rebases_recycled_alpha_counters_by_generation() {
+    use crate::migrations::migrate_rebase_recycled_alpha_asset_counters::{
+        MIGRATION_NAME, RECYCLED_ALPHA_COUNTER_OFFSETS,
+        migrate_rebase_recycled_alpha_asset_counters,
+    };
+
+    new_test_ext(1).execute_with(|| {
+        let mainnet_genesis =
+            hex_literal::hex!("2f0555cc76fc2840a25a6ea3b9637146806f1f44b090c175ffde2a7e5ab36c03");
+        frame_system::BlockHash::<Test>::insert(0_u64, H256::from_slice(&mainnet_genesis));
+
+        for &(netuid, registered_at, issuance, burned, recycled) in RECYCLED_ALPHA_COUNTER_OFFSETS {
+            let netuid = NetUid::from(netuid);
+            NetworkRegisteredAt::<Test>::insert(netuid, registered_at);
+            pallet_alpha_assets::TotalAlphaIssuance::<Test>::insert(
+                netuid,
+                AlphaBalance::from(issuance.saturating_add(11)),
+            );
+            pallet_alpha_assets::AlphaBurned::<Test>::insert(
+                netuid,
+                AlphaBalance::from(burned.saturating_add(22)),
+            );
+            pallet_alpha_assets::AlphaRecycled::<Test>::insert(
+                netuid,
+                AlphaBalance::from(recycled.saturating_add(33)),
+            );
+        }
+
+        let weight = migrate_rebase_recycled_alpha_asset_counters::<Test>();
+        assert!(!weight.is_zero());
+        assert!(HasMigrationRun::<Test>::get(MIGRATION_NAME.to_vec()));
+
+        for &(netuid, _, _, _, _) in RECYCLED_ALPHA_COUNTER_OFFSETS {
+            let netuid = NetUid::from(netuid);
+            assert_eq!(
+                pallet_alpha_assets::TotalAlphaIssuance::<Test>::get(netuid),
+                AlphaBalance::from(11)
+            );
+            assert_eq!(
+                pallet_alpha_assets::AlphaBurned::<Test>::get(netuid),
+                AlphaBalance::from(22)
+            );
+            assert_eq!(
+                pallet_alpha_assets::AlphaRecycled::<Test>::get(netuid),
+                AlphaBalance::from(33)
+            );
+        }
+
+        // The run-once guard preserves the already-rebased values.
+        migrate_rebase_recycled_alpha_asset_counters::<Test>();
+        for &(netuid, _, _, _, _) in RECYCLED_ALPHA_COUNTER_OFFSETS {
+            assert_eq!(
+                pallet_alpha_assets::AlphaBurned::<Test>::get(NetUid::from(netuid)),
+                AlphaBalance::from(22)
+            );
+        }
+    });
+}
+
+#[test]
+fn test_migrate_recycled_alpha_counters_skips_wrong_generation() {
+    use crate::migrations::migrate_rebase_recycled_alpha_asset_counters::{
+        RECYCLED_ALPHA_COUNTER_OFFSETS, migrate_rebase_recycled_alpha_asset_counters,
+    };
+
+    new_test_ext(1).execute_with(|| {
+        let mainnet_genesis =
+            hex_literal::hex!("2f0555cc76fc2840a25a6ea3b9637146806f1f44b090c175ffde2a7e5ab36c03");
+        frame_system::BlockHash::<Test>::insert(0_u64, H256::from_slice(&mainnet_genesis));
+
+        for &(netuid, registered_at, _, _, _) in RECYCLED_ALPHA_COUNTER_OFFSETS {
+            NetworkRegisteredAt::<Test>::insert(NetUid::from(netuid), registered_at);
+        }
+
+        let (mismatched_netuid, registered_at, _, burned, _) = RECYCLED_ALPHA_COUNTER_OFFSETS[0];
+        let mismatched_netuid = NetUid::from(mismatched_netuid);
+        NetworkRegisteredAt::<Test>::insert(mismatched_netuid, registered_at.saturating_add(1));
+        pallet_alpha_assets::AlphaBurned::<Test>::insert(
+            mismatched_netuid,
+            AlphaBalance::from(burned.saturating_add(99)),
+        );
+
+        migrate_rebase_recycled_alpha_asset_counters::<Test>();
+
+        assert_eq!(
+            pallet_alpha_assets::AlphaBurned::<Test>::get(mismatched_netuid),
+            AlphaBalance::from(burned.saturating_add(99)),
+            "an offset must never be applied to a different subnet generation"
+        );
+    });
+}
+
+#[test]
+fn test_recycled_alpha_counter_offsets_cover_current_registrations() {
+    use crate::migrations::migrate_rebase_recycled_alpha_asset_counters::RECYCLED_ALPHA_COUNTER_OFFSETS;
+
+    assert_eq!(RECYCLED_ALPHA_COUNTER_OFFSETS.len(), 10);
+    assert!(
+        RECYCLED_ALPHA_COUNTER_OFFSETS
+            .windows(2)
+            .all(|rows| rows[0].1 < rows[1].1),
+        "counter offsets must be ordered by registration block"
+    );
+    assert!(RECYCLED_ALPHA_COUNTER_OFFSETS.contains(&(
+        90,
+        8_618_670,
+        345_144_192_991_428,
+        116_392_269_522_858,
+        80_950_014_273,
+    )));
+}
+
+#[test]
+fn test_migrate_backfills_historical_alpha_burns_by_generation() {
+    use crate::migrations::migrate_backfill_historical_alpha_burned::{
+        HISTORICAL_ALPHA_BURNED, MIGRATION_NAME, migrate_backfill_historical_alpha_burned,
+    };
+
+    new_test_ext(1).execute_with(|| {
+        let mainnet_genesis =
+            hex_literal::hex!("2f0555cc76fc2840a25a6ea3b9637146806f1f44b090c175ffde2a7e5ab36c03");
+        frame_system::BlockHash::<Test>::insert(0_u64, H256::from_slice(&mainnet_genesis));
+
+        for &(netuid, registered_at, _) in HISTORICAL_ALPHA_BURNED {
+            let netuid = NetUid::from(netuid);
+            NetworkRegisteredAt::<Test>::insert(netuid, registered_at);
+            pallet_alpha_assets::AlphaBurned::<Test>::insert(netuid, AlphaBalance::from(17_u64));
+            pallet_alpha_assets::TotalAlphaIssuance::<Test>::insert(
+                netuid,
+                AlphaBalance::from(31_u64),
+            );
+            pallet_alpha_assets::AlphaRecycled::<Test>::insert(netuid, AlphaBalance::from(43_u64));
+        }
+
+        let weight = migrate_backfill_historical_alpha_burned::<Test>();
+        assert!(!weight.is_zero());
+        assert!(HasMigrationRun::<Test>::get(MIGRATION_NAME.to_vec()));
+
+        for &(netuid, _, historical_burned) in HISTORICAL_ALPHA_BURNED {
+            let netuid = NetUid::from(netuid);
+            assert_eq!(
+                pallet_alpha_assets::AlphaBurned::<Test>::get(netuid),
+                AlphaBalance::from(historical_burned.saturating_add(17)),
+            );
+            assert_eq!(
+                pallet_alpha_assets::TotalAlphaIssuance::<Test>::get(netuid),
+                AlphaBalance::from(31_u64),
+            );
+            assert_eq!(
+                pallet_alpha_assets::AlphaRecycled::<Test>::get(netuid),
+                AlphaBalance::from(43_u64),
+            );
+        }
+
+        migrate_backfill_historical_alpha_burned::<Test>();
+        for &(netuid, _, historical_burned) in HISTORICAL_ALPHA_BURNED {
+            assert_eq!(
+                pallet_alpha_assets::AlphaBurned::<Test>::get(NetUid::from(netuid)),
+                AlphaBalance::from(historical_burned.saturating_add(17)),
+            );
+        }
+    });
+}
+
+#[test]
+fn test_historical_alpha_burn_reconstruction_is_complete_and_canonical() {
+    use crate::migrations::migrate_backfill_historical_alpha_burned::HISTORICAL_ALPHA_BURNED;
+
+    assert_eq!(HISTORICAL_ALPHA_BURNED.len(), 119);
+    assert!(
+        HISTORICAL_ALPHA_BURNED
+            .windows(2)
+            .all(|rows| rows[0].0 < rows[1].0),
+        "netuids must be unique and sorted"
+    );
+    assert!(
+        HISTORICAL_ALPHA_BURNED
+            .iter()
+            .all(|&(_, registered_at, burned)| registered_at > 0 && burned > 0)
+    );
+    assert_eq!(
+        HISTORICAL_ALPHA_BURNED
+            .iter()
+            .map(|&(_, _, burned)| burned)
+            .sum::<u64>(),
+        61_723_043_979_842_021,
+    );
+}
+
+#[test]
+fn test_migrate_historical_alpha_burns_skips_wrong_generation() {
+    use crate::migrations::migrate_backfill_historical_alpha_burned::{
+        HISTORICAL_ALPHA_BURNED, migrate_backfill_historical_alpha_burned,
+    };
+
+    new_test_ext(1).execute_with(|| {
+        let mainnet_genesis =
+            hex_literal::hex!("2f0555cc76fc2840a25a6ea3b9637146806f1f44b090c175ffde2a7e5ab36c03");
+        frame_system::BlockHash::<Test>::insert(0_u64, H256::from_slice(&mainnet_genesis));
+
+        for &(netuid, registered_at, _) in HISTORICAL_ALPHA_BURNED {
+            NetworkRegisteredAt::<Test>::insert(NetUid::from(netuid), registered_at);
+        }
+
+        let (mismatched_netuid, registered_at, _) = HISTORICAL_ALPHA_BURNED[0];
+        let mismatched_netuid = NetUid::from(mismatched_netuid);
+        NetworkRegisteredAt::<Test>::insert(mismatched_netuid, registered_at.saturating_add(1));
+        pallet_alpha_assets::AlphaBurned::<Test>::insert(
+            mismatched_netuid,
+            AlphaBalance::from(99_u64),
+        );
+
+        migrate_backfill_historical_alpha_burned::<Test>();
+
+        assert_eq!(
+            pallet_alpha_assets::AlphaBurned::<Test>::get(mismatched_netuid),
+            AlphaBalance::from(99_u64),
+        );
+    });
+}
+
+#[test]
+fn test_migrate_historical_alpha_burns_skips_non_mainnet() {
+    use crate::migrations::migrate_backfill_historical_alpha_burned::{
+        HISTORICAL_ALPHA_BURNED, MIGRATION_NAME, migrate_backfill_historical_alpha_burned,
+    };
+
+    new_test_ext(1).execute_with(|| {
+        let (netuid, registered_at, _) = HISTORICAL_ALPHA_BURNED[0];
+        let netuid = NetUid::from(netuid);
+        NetworkRegisteredAt::<Test>::insert(netuid, registered_at);
+        pallet_alpha_assets::AlphaBurned::<Test>::insert(netuid, AlphaBalance::from(77_u64));
+
+        migrate_backfill_historical_alpha_burned::<Test>();
+
+        assert_eq!(
+            pallet_alpha_assets::AlphaBurned::<Test>::get(netuid),
+            AlphaBalance::from(77_u64),
+        );
+        assert!(HasMigrationRun::<Test>::get(MIGRATION_NAME.to_vec()));
+    });
+}
+
+#[test]
+fn test_storage_bloat_cleanup_is_bounded_and_preserves_nonzero_state() {
+    use crate::migrations::migrate_storage_bloat_v2::{
+        StorageBloatCleanupMigration, continue_storage_bloat_cleanup,
+        kickoff_storage_bloat_cleanup, storage_bloat_cleanup_complete,
+    };
+
+    new_test_ext(1).execute_with(|| {
+        const MIGRATION_NAME: &[u8] = b"migrate_storage_bloat_v3";
+        let netuid = NetUid::from(1);
+        let hot_zero = U256::from(10);
+        let hot_nonzero = U256::from(11);
+        let coldkey = U256::from(12);
+
+        let raw_key = |pallet: &str, item: &str, suffix: u8| {
+            let mut key = [twox_128(pallet.as_bytes()), twox_128(item.as_bytes())].concat();
+            key.push(suffix);
+            key
+        };
+        let dead_items = [
+            "TotalHotkeyStake",
+            "PendingdHotkeyEmission",
+            "PendingdHotkeyEmissionUntouchable",
+            "LastHotkeyEmissionDrain",
+            "StakeDeltaSinceLastEmissionDrain",
+            "TotalColdkeyStake",
+            "LastAddStakeIncrease",
+            "ColdkeyArbitrationBlock",
+        ];
+        let dead_keys: Vec<_> = dead_items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let key = raw_key("SubtensorModule", item, index as u8);
+                sp_io::storage::set(&key, &[1]);
+                key
+            })
+            .collect();
+
+        Alpha::<Test>::insert((hot_zero, coldkey, netuid), U64F64::from_num(0));
+        Alpha::<Test>::insert((hot_nonzero, coldkey, netuid), U64F64::from_num(7));
+        AlphaV2::<Test>::insert((hot_zero, coldkey, netuid), share_pool::SafeFloat::zero());
+        AlphaV2::<Test>::insert(
+            (hot_nonzero, coldkey, netuid),
+            share_pool::SafeFloat::from(8_u64),
+        );
+        TotalHotkeyShares::<Test>::insert(hot_zero, netuid, U64F64::from_num(0));
+        TotalHotkeyShares::<Test>::insert(hot_nonzero, netuid, U64F64::from_num(9));
+        TotalHotkeyAlpha::<Test>::insert(hot_zero, netuid, AlphaBalance::ZERO);
+        TotalHotkeyAlpha::<Test>::insert(hot_nonzero, netuid, AlphaBalance::from(13));
+        TotalHotkeyAlphaLastEpoch::<Test>::insert(hot_zero, netuid, AlphaBalance::ZERO);
+        TotalHotkeyAlphaLastEpoch::<Test>::insert(hot_nonzero, netuid, AlphaBalance::from(15));
+        StakingHotkeys::<Test>::insert(hot_zero, Vec::<U256>::new());
+        StakingHotkeys::<Test>::insert(hot_nonzero, vec![coldkey]);
+        let used_work = vec![1, 2, 3, 4];
+        UsedWork::<Test>::insert(&used_work, 41);
+        LastColdkeyHotkeyStakeBlock::<Test>::insert(coldkey, hot_zero, 42);
+        assert_eq!(RootStakeUnlockInterval::<Test>::get(), 0);
+
+        let kickoff_weight = kickoff_storage_bloat_cleanup::<Test>();
+        assert!(!kickoff_weight.is_zero());
+        assert!(StorageBloatCleanupMigration::<Test>::exists());
+        assert!(!storage_bloat_cleanup_complete::<Test>());
+
+        let limit = <Test as Config>::DbWeight::get().reads_writes(8, 5);
+        let mut passes = 0;
+        while StorageBloatCleanupMigration::<Test>::exists() {
+            let used = continue_storage_bloat_cleanup::<Test>(limit);
+            assert!(used.all_lte(limit));
+            passes += 1;
+            assert!(passes < 100, "bounded cleanup did not converge");
+        }
+        assert!(passes > 1, "test must exercise resumable progress");
+        assert!(HasMigrationRun::<Test>::get(MIGRATION_NAME));
+        assert!(storage_bloat_cleanup_complete::<Test>());
+
+        for key in dead_keys {
+            assert!(sp_io::storage::get(&key).is_none());
+        }
+        assert!(!Alpha::<Test>::contains_key((hot_zero, coldkey, netuid)));
+        assert_eq!(
+            Alpha::<Test>::get((hot_nonzero, coldkey, netuid)),
+            U64F64::from_num(7)
+        );
+        assert!(!AlphaV2::<Test>::contains_key((hot_zero, coldkey, netuid)));
+        assert_eq!(
+            AlphaV2::<Test>::get((hot_nonzero, coldkey, netuid)),
+            share_pool::SafeFloat::from(8_u64)
+        );
+        assert!(!TotalHotkeyShares::<Test>::contains_key(hot_zero, netuid));
+        assert_eq!(
+            TotalHotkeyShares::<Test>::get(hot_nonzero, netuid),
+            U64F64::from_num(9)
+        );
+        assert!(!TotalHotkeyAlpha::<Test>::contains_key(hot_zero, netuid));
+        assert_eq!(
+            TotalHotkeyAlpha::<Test>::get(hot_nonzero, netuid),
+            AlphaBalance::from(13)
+        );
+        assert!(!TotalHotkeyAlphaLastEpoch::<Test>::contains_key(
+            hot_zero, netuid
+        ));
+        assert_eq!(
+            TotalHotkeyAlphaLastEpoch::<Test>::get(hot_nonzero, netuid),
+            AlphaBalance::from(15)
+        );
+        assert!(!StakingHotkeys::<Test>::contains_key(hot_zero));
+        assert_eq!(StakingHotkeys::<Test>::get(hot_nonzero), vec![coldkey]);
+        assert_eq!(UsedWork::<Test>::get(&used_work), 41);
+        assert_eq!(
+            LastColdkeyHotkeyStakeBlock::<Test>::get(coldkey, hot_zero),
+            Some(42)
+        );
+
+        // Once marked complete, an upgrade cannot restart the sweep.
+        kickoff_storage_bloat_cleanup::<Test>();
+        assert!(!StorageBloatCleanupMigration::<Test>::exists());
+    });
+}
+
+#[test]
+fn test_storage_bloat_cleanup_preserves_root_age_when_hold_is_enabled() {
+    use crate::migrations::migrate_storage_bloat_v2::{
+        continue_storage_bloat_cleanup, kickoff_storage_bloat_cleanup,
+    };
+
+    new_test_ext(1).execute_with(|| {
+        let coldkey = U256::from(20);
+        let hotkey = U256::from(21);
+        RootStakeUnlockInterval::<Test>::put(100);
+        LastColdkeyHotkeyStakeBlock::<Test>::insert(coldkey, hotkey, 42);
+
+        kickoff_storage_bloat_cleanup::<Test>();
+        continue_storage_bloat_cleanup::<Test>(Weight::MAX);
+
+        assert_eq!(
+            LastColdkeyHotkeyStakeBlock::<Test>::get(coldkey, hotkey),
+            Some(42)
+        );
+    });
+}
+
+// PROTECTED_REGRESSION: staking hotkeys removal follows last alpha key; changes require explicit human approval.
+#[test]
+fn test_staking_hotkeys_removal_follows_last_alpha_key() {
+    new_test_ext(1).execute_with(|| {
+        let hotkey = U256::from(200);
+        let coldkey = U256::from(100);
+        let first = NetUid::from(1);
+        let second = NetUid::from(2);
+        StakingHotkeys::<Test>::insert(coldkey, vec![hotkey]);
+        // A historical fractional position may quote zero, but its stored shares
+        // must stay discoverable until the alpha cleanup removes them.
+        Alpha::<Test>::insert((hotkey, coldkey, first), U64F64::from_num(0.01));
+        AlphaV2::<Test>::insert((hotkey, coldkey, second), share_pool::SafeFloat::zero());
+        SubtensorModule::maybe_remove_staking_hotkey(&hotkey, &coldkey);
+        assert_eq!(StakingHotkeys::<Test>::get(coldkey), vec![hotkey]);
+
+        Alpha::<Test>::remove((hotkey, coldkey, first));
+        SubtensorModule::maybe_remove_staking_hotkey(&hotkey, &coldkey);
+        assert_eq!(StakingHotkeys::<Test>::get(coldkey), vec![hotkey]);
+
+        AlphaV2::<Test>::remove((hotkey, coldkey, second));
+        for watermark in [-1_i128, 1_i128] {
+            BasketClaimed::<Test>::insert(hotkey, coldkey, watermark);
+            SubtensorModule::maybe_remove_staking_hotkey(&hotkey, &coldkey);
+            assert_eq!(StakingHotkeys::<Test>::get(coldkey), vec![hotkey]);
+        }
+        BasketClaimed::<Test>::remove(hotkey, coldkey);
+        SubtensorModule::maybe_remove_staking_hotkey(&hotkey, &coldkey);
+        assert!(!StakingHotkeys::<Test>::contains_key(coldkey));
+    });
+}
+
+#[test]
+fn test_storage_bloat_cleanup_removes_index_with_last_alpha_key() {
+    use crate::migrations::migrate_storage_bloat_v2::{
+        StorageBloatCleanupMigration, continue_storage_bloat_cleanup, kickoff_storage_bloat_cleanup,
+    };
+
+    new_test_ext(1).execute_with(|| {
+        let coldkey = U256::from(100);
+        let empty = U256::from(200);
+        let live = U256::from(201);
+        let claimant = U256::from(202);
+        let legacy_only = U256::from(203);
+        let first = NetUid::from(1);
+        let second = NetUid::from(2);
+        StakingHotkeys::<Test>::insert(coldkey, vec![empty, live, claimant, legacy_only]);
+        Alpha::<Test>::insert((legacy_only, coldkey, first), U64F64::from_num(0));
+        for hotkey in [empty, live, claimant] {
+            Alpha::<Test>::insert((hotkey, coldkey, first), U64F64::from_num(0));
+            AlphaV2::<Test>::insert((hotkey, coldkey, first), share_pool::SafeFloat::zero());
+        }
+        // One alpha-rao on another subnet is enough: the transaction minimum is
+        // not a reason to hide a retained position.
+        SubtensorModule::increase_stake_for_hotkey_and_coldkey_on_subnet(
+            &live,
+            &coldkey,
+            second,
+            1_u64.into(),
+        );
+        BasketClaimed::<Test>::insert(claimant, coldkey, -1);
+        kickoff_storage_bloat_cleanup::<Test>();
+        let limit = <Test as Config>::DbWeight::get().reads_writes(8, 5);
+        for _ in 0..100 {
+            let used = continue_storage_bloat_cleanup::<Test>(limit);
+            assert!(used.all_lte(limit));
+            if !StorageBloatCleanupMigration::<Test>::exists() {
+                break;
+            }
+        }
+        assert!(!StorageBloatCleanupMigration::<Test>::exists());
+        assert!(!Alpha::<Test>::contains_key((legacy_only, coldkey, first)));
+        assert!(!AlphaV2::<Test>::contains_key((empty, coldkey, first)));
+        // No separate StakingHotkeys sweep was run: deletion updates the index itself.
+        assert_eq!(StakingHotkeys::<Test>::get(coldkey), vec![live, claimant]);
+    });
+}
+
+#[test]
+fn test_staking_hotkeys_cleanup_is_bounded_and_preserves_live_relationships() {
+    use crate::migrations::migrate_cleanup_staking_hotkeys::{
+        MIGRATION_NAME, StakingHotkeysCleanupMigration, continue_staking_hotkeys_cleanup,
+        kickoff_staking_hotkeys_cleanup,
+    };
+
+    new_test_ext(1).execute_with(|| {
+        let coldkey = U256::from(100);
+        let all_stale_coldkey = U256::from(101);
+        let empty_coldkey = U256::from(102);
+        let stale = U256::from(200);
+        let legacy = U256::from(201);
+        let v2 = U256::from(202);
+        let basket = U256::from(203);
+        let other_stale = U256::from(204);
+        let zero_v2 = U256::from(205);
+        let netuid = NetUid::from(1);
+
+        // Previous cleanups must not suppress the new pass.
+        HasMigrationRun::<Test>::insert(&b"migrate_cleanup_staking_hotkeys"[..], true);
+        HasMigrationRun::<Test>::insert(&b"migrate_cleanup_staking_hotkeys_v2"[..], true);
+        StakingHotkeys::<Test>::insert(coldkey, vec![stale, legacy, v2, basket, zero_v2]);
+        StakingHotkeys::<Test>::insert(all_stale_coldkey, vec![other_stale]);
+        StakingHotkeys::<Test>::insert(empty_coldkey, Vec::<U256>::new());
+        Alpha::<Test>::insert((legacy, coldkey, netuid), U64F64::from_num(0.01));
+        AlphaV2::<Test>::insert((v2, coldkey, netuid), share_pool::SafeFloat::from(1_u64));
+        AlphaV2::<Test>::insert((zero_v2, coldkey, netuid), share_pool::SafeFloat::zero());
+        BasketClaimed::<Test>::insert(basket, coldkey, -1);
+
+        crate::migrations::migrate_storage_bloat_v2::kickoff_storage_bloat_cleanup::<Test>();
+        crate::migrations::migrate_storage_bloat_v2::continue_storage_bloat_cleanup::<Test>(
+            Weight::MAX,
+        );
+        assert!(!AlphaV2::<Test>::contains_key((zero_v2, coldkey, netuid)));
+
+        let kickoff_weight = kickoff_staking_hotkeys_cleanup::<Test>();
+        assert!(!kickoff_weight.is_zero());
+        assert!(StakingHotkeysCleanupMigration::<Test>::exists());
+
+        let before_tiny_pass = StakingHotkeysCleanupMigration::<Test>::get().unwrap();
+        let tiny_limit = <Test as Config>::DbWeight::get().reads_writes(1, 1);
+        assert!(continue_staking_hotkeys_cleanup::<Test>(tiny_limit).is_zero());
+        assert_eq!(
+            StakingHotkeysCleanupMigration::<Test>::get().unwrap(),
+            before_tiny_pass,
+            "a pass below fixed overhead must not advance the cursor"
+        );
+
+        // This budget admits at most one relationship plus a possible vector rewrite per pass.
+        let limit = <Test as Config>::DbWeight::get().reads_writes(7, 3);
+        let mut passes = 0;
+        while StakingHotkeysCleanupMigration::<Test>::exists() {
+            let used = continue_staking_hotkeys_cleanup::<Test>(limit);
+            assert!(used.all_lte(limit));
+            passes += 1;
+            assert!(passes < 20, "bounded cleanup did not converge");
+        }
+
+        assert!(passes > 1, "test must exercise resumable progress");
+        assert_eq!(
+            StakingHotkeys::<Test>::get(coldkey),
+            vec![legacy, v2, basket]
+        );
+        assert!(!StakingHotkeys::<Test>::contains_key(all_stale_coldkey));
+        assert!(!StakingHotkeys::<Test>::contains_key(empty_coldkey));
+        assert!(HasMigrationRun::<Test>::get(MIGRATION_NAME));
+
+        // Completion is idempotent across later runtime upgrades.
+        kickoff_staking_hotkeys_cleanup::<Test>();
+        assert!(!StakingHotkeysCleanupMigration::<Test>::exists());
+    });
+}
+
+#[test]
+fn test_staking_hotkeys_cleanup_preserves_stake_added_between_passes() {
+    use crate::migrations::migrate_cleanup_staking_hotkeys::{
+        StakingHotkeysCleanupMigration, continue_staking_hotkeys_cleanup,
+        kickoff_staking_hotkeys_cleanup,
+    };
+
+    new_test_ext(1).execute_with(|| {
+        let coldkey = U256::from(300);
+        let revived = U256::from(400);
+        let stale_one = U256::from(401);
+        let stale_two = U256::from(402);
+        let added_later = U256::from(403);
+        let netuid = NetUid::from(1);
+
+        StakingHotkeys::<Test>::insert(coldkey, vec![revived, stale_one, stale_two]);
+        kickoff_staking_hotkeys_cleanup::<Test>();
+
+        let limit = <Test as Config>::DbWeight::get().reads_writes(7, 3);
+        let first_used = continue_staking_hotkeys_cleanup::<Test>(limit);
+        assert!(first_used.all_lte(limit));
+        assert!(StakingHotkeysCleanupMigration::<Test>::exists());
+
+        // Both a snapshotted candidate and a newly appended relationship become live while the
+        // migration cursor is paused. Neither may be overwritten by the old row snapshot.
+        AlphaV2::<Test>::insert(
+            (revived, coldkey, netuid),
+            share_pool::SafeFloat::from(1_u64),
+        );
+        AlphaV2::<Test>::insert(
+            (added_later, coldkey, netuid),
+            share_pool::SafeFloat::from(1_u64),
+        );
+        StakingHotkeys::<Test>::mutate(coldkey, |hotkeys| hotkeys.push(added_later));
+
+        let mut passes = 0;
+        while StakingHotkeysCleanupMigration::<Test>::exists() {
+            let used = continue_staking_hotkeys_cleanup::<Test>(limit);
+            assert!(used.all_lte(limit));
+            passes += 1;
+            assert!(passes < 20, "bounded cleanup did not converge");
+        }
+
+        assert_eq!(
+            StakingHotkeys::<Test>::get(coldkey),
+            vec![revived, added_later]
+        );
+    });
+}
+
+// =============================================================================
+// Spec 468: enable basket trading (one-shot, stamped)
+// =============================================================================
+
+#[test]
+fn test_migrate_enable_basket_trading_flips_once_and_stamps() {
+    new_test_ext(1).execute_with(|| {
+        use crate::migrations::migrate_enable_basket_trading::{
+            MIGRATION_NAME, migrate_enable_basket_trading,
+        };
+        assert!(!BasketTradingEnabled::<Test>::get());
+        assert!(!HasMigrationRun::<Test>::get(MIGRATION_NAME.to_vec()));
+
+        let first = migrate_enable_basket_trading::<Test>();
+        assert!(
+            BasketTradingEnabled::<Test>::get(),
+            "first run enables trading"
+        );
+        assert!(HasMigrationRun::<Test>::get(MIGRATION_NAME.to_vec()));
+        assert_eq!(first, <Test as Config>::DbWeight::get().reads_writes(2, 2));
+
+        // Governance turns trading off after the upgrade: later runs must not undo that.
+        BasketTradingEnabled::<Test>::put(false);
+        let second = migrate_enable_basket_trading::<Test>();
+        assert!(!BasketTradingEnabled::<Test>::get(), "a re-run is a no-op");
+        assert_eq!(second, <Test as Config>::DbWeight::get().reads(1));
+    });
+}
+
+#[test]
+fn test_migrate_enable_basket_trading_only_stamps_when_already_on() {
+    new_test_ext(1).execute_with(|| {
+        use crate::migrations::migrate_enable_basket_trading::{
+            MIGRATION_NAME, migrate_enable_basket_trading,
+        };
+        // Devnet / testnet: trading is already on. The migration writes only the stamp.
+        BasketTradingEnabled::<Test>::put(true);
+        let weight = migrate_enable_basket_trading::<Test>();
+        assert!(BasketTradingEnabled::<Test>::get());
+        assert!(HasMigrationRun::<Test>::get(MIGRATION_NAME.to_vec()));
+        assert_eq!(weight, <Test as Config>::DbWeight::get().reads_writes(2, 1));
     });
 }

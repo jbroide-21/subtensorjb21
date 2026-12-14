@@ -18,7 +18,6 @@ Usage (from sdk/python, whose environment provides the bittensor SDK):
 from __future__ import annotations
 
 import argparse
-import filecmp
 import functools
 import inspect
 import json
@@ -104,10 +103,15 @@ def body_after_summary(doc: str) -> str:
 # --- Parameter rendering ---------------------------------------------------
 
 
+def _takes_all(fragment: dict) -> bool:
+    """Whether a money fragment accepts the ``"all"`` sentinel."""
+    return any(option.get("enum") == ["all"] for option in fragment["anyOf"])
+
+
 def schema_type(fragment: dict) -> str:
     """Human-readable type from a JSON-schema property fragment."""
     if "anyOf" in fragment:
-        return "number \\| `\"all\"`"
+        return "number \\| `\"all\"`" if _takes_all(fragment) else "number"
     t = fragment.get("type", "any")
     if isinstance(t, list):
         return " \\| ".join(t)
@@ -129,14 +133,14 @@ def cli_placeholder(field_name: str, fragment: dict) -> str:
     if field_name.endswith("_ss58"):
         return "<ss58|name>"
     if "anyOf" in fragment:
-        return "<amount|all>"
+        return "<amount|all>" if _takes_all(fragment) else "<amount>"
     t = fragment.get("type")
     if t == "integer":
         return "<int>"
     if t == "number":
         return "<number>"
     if t == "array":
-        return "<a,b,c>"
+        return "'<json>'" if fragment.get("items", {}).get("type") == "object" else "<a,b,c>"
     if t == "object":
         return "'<json>'"
     return "<value>"
@@ -154,7 +158,15 @@ def cli_arg(field_name: str, fragment: dict) -> str:
 def py_placeholder(field_name: str, fragment: dict) -> str:
     if field_name == "netuid":
         return "1"
+    if field_name in {"origin_netuid", "source_netuid"}:
+        return "1"
+    if field_name in {"dest_netuid", "destination_netuid"}:
+        return "2"
     if field_name.endswith("_ss58"):
+        if field_name.startswith(("dest_", "destination_", "new_")):
+            return '"5G...destination"'
+        if field_name.startswith(("origin_", "source_")):
+            return '"5F...origin"'
         return '"5F..."'
     if "anyOf" in fragment:
         return "1.0"
@@ -198,19 +210,21 @@ def params_table(schema: dict) -> str:
 #
 # Each intent declares the chain call(s) it wraps; the pages link (and quote)
 # the actual dispatchable from the Rust source, served by the site's /code
-# viewer. Extraction is deterministic over the checkout, so --check also
-# catches docs whose line anchors drifted after a Rust change.
+# viewer. Extraction is deterministic over the checkout, so --check catches quoted
+# code that changed after a Rust edit (line numbers alone are not checked).
 
 REPO_ROOT = APP_DIR.parents[2]
 
 # Runtime pallet name (as used in Intent.wraps, storage containers, and the
 # chain error catalog) -> in-repo crate directory.
 PALLET_DIRS = {
+    "HashedAccounts": "pallets/hashed-accounts",
     "SubtensorModule": "pallets/subtensor",
     "AdminUtils": "pallets/admin-utils",
     "Commitments": "pallets/commitments",
     "Crowdloan": "pallets/crowdloan",
     "Drand": "pallets/drand",
+    "Lending": "pallets/lending",
     "LimitOrders": "pallets/limit-orders",
     "MevShield": "pallets/shield",
     "Proxy": "pallets/proxy",
@@ -282,7 +296,7 @@ def find_dispatchable(pallet_dir: str, call: str) -> dict | None:
                     start = j
                     break
                 stripped = lines[j].strip()
-                if "pub fn " in stripped or stripped == "}":
+                if "pub fn " in stripped:
                     break
             if start is None:
                 continue
@@ -368,7 +382,7 @@ def find_error_variant(pallet: str, name: str) -> tuple[str, int] | None:
 # Crates searched for runtime-API implementations, in preference order: the
 # rpc_info modules carry the real logic; runtime/src/lib.rs only has the
 # impl_runtime_apis! glue and is the fallback.
-_RUNTIME_API_DIRS = ("pallets/subtensor", "pallets/swap", "runtime")
+_RUNTIME_API_DIRS = ("pallets/subtensor", "pallets/swap", "pallets/lending", "runtime")
 
 
 @functools.lru_cache(maxsize=None)
@@ -640,12 +654,38 @@ def intent_page(op: str, cls) -> str:
     # Intents may pin a friendlier CLI spelling (e.g. root registration goes
     # through the ordinary `subnets register` command); default to the
     # generic tx command.
+    # Setters that take exactly one of their optional values show one.
+    examples = {
+        "trim_subnet": {"max_n": "64"},
+        "trim_null_subnet_batch": {"target": "64"},
+        "set_gamma_deposit_daily_spend_cap": {"daily_spend_cap_gamma": "10"},
+        "set_short_params": {"cover_bps": "40_000"},
+        "set_long_params": {"dump_cover_bps": "10_000"},
+        "set_lending_params": {"apr_bps": "2_000"},
+    }.get(op, {})
+    shown = required + [n for n in examples if n not in required]
+
     cli_parts = [getattr(cls, "cli_example", None) or f"btcli tx {kebab(op)}"]
-    for name in required:
+    for name in shown:
         cli_parts.append(cli_arg(name, props[name]))
     cli_cmd = " \\\n  ".join(cli_parts)
 
-    py_args = ", ".join(f"{n}={py_placeholder(n, props[n])}" for n in required)
+    py_args = ", ".join(
+        f"{n}={examples.get(n, py_placeholder(n, props[n]))}" for n in shown
+    )
+    # A long takes one side. The page shows the two commands, not one command
+    # that asks for both amounts.
+    if op == "open_long":
+        base = cls.cli_example
+        alpha_cmd = f"{base} --netuid <int> --alpha <amount> --hotkey <ss58|name>"
+        tao_cmd = f"{base} --netuid <int> --tao <amount> --hotkey <ss58|name>"
+        cli_block = (
+            f"{alpha_cmd} --dry-run\n{alpha_cmd} -w my_coldkey\n"
+            f"{tao_cmd} --dry-run\n{tao_cmd} -w my_coldkey"
+        )
+        py_args = 'netuid=1, hotkey_ss58="<hotkey>", tao="10"'
+    else:
+        cli_block = f"{cli_cmd} --dry-run\n{cli_cmd} -w my_coldkey"
     class_name = cls.__name__
 
     return f"""{frontmatter(kebab(op), summary)}
@@ -667,8 +707,7 @@ Preview with `--dry-run` (shows fee, effects, and policy result without
 submitting), then submit:
 
 ```bash
-{cli_cmd} --dry-run
-{cli_cmd} -w my_coldkey
+{cli_block}
 ```
 
 ## Python
@@ -1328,8 +1367,22 @@ def generate(content_root: Path) -> None:
         )
 
 
+# Source line numbers in /code links and catalog entries move with every unrelated Rust
+# edit. --check masks them so only real drift (wording, snippets, links to a different
+# symbol or file) fails; any regeneration refreshes the numbers.
+_LINE_REF = re.compile(r'(#L)\d+(?:-L\d+)?|("(?:line|end_line)": )\d+')
+
+
+def _same_ignoring_line_numbers(fresh: Path, committed: Path) -> bool:
+    def masked(path: Path) -> str:
+        return _LINE_REF.sub(r"\1\2", path.read_text())
+
+    return masked(fresh) == masked(committed)
+
+
 def check() -> int:
-    """Regenerate into a temp dir and diff against the committed output."""
+    """Regenerate into a temp dir and diff against the committed output, ignoring
+    source line numbers."""
     stale: list[str] = []
     with tempfile.TemporaryDirectory() as tmp:
         tmp_content = Path(tmp) / "content"
@@ -1346,7 +1399,7 @@ def check() -> int:
                     continue
                 rel = fresh.relative_to(fresh_root)
                 committed = committed_root / rel
-                if not committed.exists() or not filecmp.cmp(fresh, committed, shallow=False):
+                if not committed.exists() or not _same_ignoring_line_numbers(fresh, committed):
                     stale.append(str(committed))
         # Files that were generated once but no longer are (e.g. a removed intent).
         for sub in ("tx", "query", "errors"):

@@ -6,9 +6,11 @@ from typing import Any, Optional
 
 import typer
 
+from ....balance import Balance
 from ....evm import addresses as evm_addresses
 from ....evm import contracts as evm_contracts
 from ....evm import precompiles as evm_precompiles
+from ....evm import rpc as evm_rpc
 from ...context import ctx_of
 from ...globals import evm_key_signed, with_globals, with_tx_globals
 from ._shared import (
@@ -16,6 +18,7 @@ from ._shared import (
     PANEL_CHAIN,
     RPC_URL_OPTION,
     _key_info,
+    _native_arguments,
     _rpc,
     _run_evm,
     _submit_evm_tx,
@@ -115,11 +118,10 @@ def _find_function(app_ctx, functions: "list[dict]", label: str, name: str) -> d
 
 
 @with_tx_globals
-@evm_key_signed
 def call(
     ctx: typer.Context,
-    name: str = typer.Argument(
-        ...,
+    name: Optional[str] = typer.Argument(
+        None,
         help="Precompile name (see `btcli evm precompiles`) or a 0x contract "
         "address (requires --abi).",
     ),
@@ -144,6 +146,19 @@ def call(
         None, "--evm-key", help=f"{EVM_KEY_HELP} Needed only for non-view functions."
     ),
     rpc_url: Optional[str] = RPC_URL_OPTION,
+    pq_wallet_name: Optional[str] = typer.Option(
+        None, "--pq-wallet.name", help="Use this PQ wallet instead of an EVM ECDSA key."
+    ),
+    target: Optional[str] = typer.Option(None, "--target", help="Raw-call H160 (PQ wallet only)."),
+    data: str = typer.Option("0x", "--data", help="Raw-call calldata (PQ wallet only)."),
+    value: str = typer.Option("0", "--value", help="Raw-call TAO value (PQ wallet only)."),
+    gas_limit: int = typer.Option(100_000, "--gas-limit", min=21_000),
+    max_fee: int = typer.Option(
+        10_000_000_000, "--max-fee-per-gas", min=0, help="Maximum fee in wei per gas."
+    ),
+    pq_password_stdin: bool = typer.Option(
+        False, "--pq-wallet-password-stdin", help="Read the PQ keyfile password from stdin."
+    ),
 ):
     """Call a precompile or contract function: views free via eth_call, writes signed.
 
@@ -153,6 +168,53 @@ def call(
     way: `btcli evm call 0xADDRESS fn args --abi ./artifact.json`.
     """
     app_ctx = ctx_of(ctx)
+    if pq_wallet_name is not None:
+        from . import pq
+
+        if name is not None or target is None:
+            raise typer.BadParameter(
+                "PQ raw calls require --target and no positional target", param_hint="--target"
+            )
+        try:
+            _, address = pq._h160(target)
+            calldata = pq._hex(data, "data")
+            value_wei = evm_rpc.balance_to_wei(Balance.from_tao(value))
+            preview = pq._review_and_confirm_pq_evm_call(
+                app_ctx,
+                name=pq_wallet_name,
+                target=address,
+                data=calldata,
+                value_wei=value_wei,
+                gas_limit=gas_limit,
+                max_fee=max_fee,
+                summary="PQ EVM call",
+            )
+            if preview is not None:
+                app_ctx.output.detail("PQ EVM call", preview)
+                return
+            result = app_ctx.run(
+                lambda client: pq._pq_evm_call(
+                    client,
+                    app_ctx,
+                    pq_wallet_name,
+                    address,
+                    calldata,
+                    value_wei,
+                    gas_limit,
+                    max_fee,
+                    pq_password_stdin,
+                    _reviewed=True,
+                    summary="PQ EVM call",
+                )
+            )
+            app_ctx.output.detail("PQ EVM call", result)
+        except (ValueError, OSError) as error:
+            app_ctx.output.error(str(error))
+            raise typer.Exit(1) from error
+        return
+    if name is None:
+        raise typer.BadParameter("a target is required", param_hint="NAME")
+    evm_key_signed(lambda context: None)(ctx)
     label, address, functions, precompile_name = _call_target(app_ctx, name, abi_path)
 
     if function is None:
@@ -180,7 +242,8 @@ def call(
 
     fn_abi = _find_function(app_ctx, functions, label, function)
     try:
-        data = evm_precompiles.encode_call(fn_abi, list(args or []))
+        resolved_args = _native_arguments(app_ctx, fn_abi, list(args or []), rpc_url)
+        data = evm_precompiles.encode_call(fn_abi, resolved_args)
     except ValueError as error:
         app_ctx.output.error(str(error))
         raise typer.Exit(2)
@@ -199,7 +262,7 @@ def call(
 
     preview_fields: dict[str, Any] = {}
     try:
-        decoded = evm_precompiles.describe_arguments(fn_abi, list(args or []))
+        decoded = evm_precompiles.describe_arguments(fn_abi, resolved_args)
         preview_fields.update({f"arg {k}": v for k, v in decoded.items()})
     except Exception:
         pass
@@ -207,10 +270,13 @@ def call(
         role = evm_precompiles.caller_role(precompile_name, function)
         if role:
             info = _key_info(app_ctx, key)
-            preview_fields["caller mirror"] = f"{info.ss58_mirror} acts as the {role}"
+            preview_fields["caller"] = (
+                f"{info.address}'s runtime-mapped native account acts as the {role}"
+            )
         if precompile_name == "subnet" and function == "registerNetwork":
             app_ctx.output.message(
-                "warning: the caller mirror becomes the subnet owner, and some owner "
+                "warning: the caller's mapped native account becomes the subnet owner, "
+                "and some owner "
                 "operations (notably start-call, which activates emissions) have no "
                 "precompile — they require a native coldkey signature"
             )

@@ -15,26 +15,74 @@ network at all).
 from __future__ import annotations
 
 import asyncio
-from typing import Any, AsyncIterator, Awaitable, Callable, Optional, Protocol, TypeVar
+import contextlib
+from dataclasses import replace
+from typing import Any, AsyncIterator, Awaitable, Callable, Optional, Protocol, TypedDict, TypeVar
 
 from ._transport import SubstrateConnection
 from ._transport.contract import (
+    CallBytes,
+    HashedSigningSnapshot,
     InclusionReport,
     MultisigAccount,
     SignedExtrinsic,
     UnsignedExtrinsic,
 )
-from ._transport.errors import StateDiscardedError, SubstrateRequestException
+from ._transport.errors import (
+    ExtrinsicNotFound,
+    ExtrinsicSubmissionRejected,
+    MaxRetriesExceeded,
+    RpcPolicyRejection,
+    StateDiscardedError,
+    SubstrateRequestException,
+)
+from ._transport.extrinsics import NonceReplacements
 from .balance import Balance
+from .error_map import ErrorCode
 from .result import (
+    BittensorError,
     ChainError,
     ConnectionNotReady,
     ExtrinsicResult,
+    RpcConnectionError,
+    RpcPolicyError,
     chain_error_from_substrate_request,
 )
 from .settings import DEFAULT_ERA_PERIOD, SS58_FORMAT, explorer_extrinsic_url
+from .sp_core import REGISTERED_CRYPTO_TYPES, is_stateless_pq
 
 T = TypeVar("T")
+
+
+def _public_rpc_error(error: Exception) -> RpcConnectionError:
+    """Translate private transport failures at the public Substrate boundary."""
+    if isinstance(error, RpcPolicyRejection):
+        return RpcPolicyError(
+            str(error),
+            status_code=error.status_code,
+            retry_after=error.retry_after,
+            policy=error.policy,
+            reason=error.reason,
+        )
+    detail = str(error).strip()
+    if not detail:
+        detail = (
+            "the connection timed out without a response"
+            if isinstance(error, TimeoutError)
+            else "the RPC connection failed without an error detail"
+        )
+    return RpcConnectionError(detail)
+
+
+def _public_request_error(error: SubstrateRequestException) -> Exception:
+    """Keep endpoint policy metadata; classify other request failures as chain errors."""
+    if isinstance(error, (RpcPolicyRejection, MaxRetriesExceeded)):
+        return _public_rpc_error(error)
+    return chain_error_from_substrate_request(error)
+
+
+class _SigningRuntime(TypedDict, total=False):
+    expected_spec_version: int
 
 
 class Substrate(Protocol):
@@ -80,16 +128,25 @@ class Substrate(Protocol):
         """Hash of a block number (defaults to the chain head)."""
         ...
 
+    async def chain_type(self) -> str:
+        """The node's chain type: ``Live``, ``Development``, ``Local`` or ``Custom``."""
+        ...
+
     async def block_number(self) -> int:
         """Current chain block number."""
+        ...
+
+    async def finalized_block_number(self) -> int:
+        """Current finalized chain block number."""
         ...
 
     async def block_time(self) -> float:
         """Seconds per block, detected from the chain."""
         ...
 
-    async def spec_version(self) -> int:
-        """The connected runtime's ``spec_version`` (at the chain head)."""
+    async def spec_version(self, block_hash: Optional[str] = None) -> int:
+        """The connected runtime's ``spec_version``: at the chain head, or in the state
+        of ``block_hash``."""
         ...
 
     async def get_block(
@@ -107,6 +164,24 @@ class Substrate(Protocol):
     ) -> Any:
         """Read one storage item, returning its plain decoded value."""
         ...
+
+    async def storage_exists(
+        self,
+        module: str,
+        storage_function: str,
+        params: Optional[list] = None,
+        block_hash: Optional[str] = None,
+    ) -> bool:
+        """Whether a storage key is present, without applying its default value."""
+        ...
+
+    async def map_has_entries(
+        self,
+        module: str,
+        storage_function: str,
+        params: list,
+        block_hash: Optional[str] = None,
+    ) -> bool: ...
 
     async def query_map(
         self,
@@ -134,12 +209,18 @@ class Substrate(Protocol):
         """Call a runtime API, returning its plain decoded value."""
         ...
 
-    async def constant(self, module: str, name: str) -> Any:
+    async def constant(self, module: str, name: str, block_hash: Optional[str] = None) -> Any:
         """Read a pallet constant."""
         ...
 
     async def decode_scale(self, type_string: str, data: Any) -> Any:
         """Decode SCALE-encoded bytes against the connected runtime's types."""
+        ...
+
+    async def decode_commitment_registration(
+        self, data: Any, block_hash: Optional[str] = None
+    ) -> Any:
+        """Decode a channel commitment using its metadata-declared registration type."""
         ...
 
     def blocks(self, *, finalized: bool = False) -> AsyncIterator[dict]:
@@ -156,11 +237,28 @@ class Substrate(Protocol):
         """Compose a generated ``(module, function, params)`` call into a chain-ready call."""
         ...
 
-    async def estimate_fee(self, call, keypair) -> Balance:
+    async def estimate_fee(
+        self, call, keypair, *, period: Optional[int] = DEFAULT_ERA_PERIOD
+    ) -> Balance:
         """Estimate the fee for a call without submitting it (no signature needed)."""
         ...
 
-    async def estimate_weight(self, call, keypair) -> dict:
+    async def estimate_shielded_carrier_fee(
+        self,
+        call,
+        keypair,
+        *,
+        period: int,
+        carrier_real: Optional[str] = None,
+        carrier_proxy_type: Optional[str] = None,
+    ) -> Balance:
+        """Quote a carrier sized from the inner call and complete signing envelope.
+
+        ``carrier_real`` quotes ``Proxy.proxy(carrier_real, submit_encrypted)``.
+        """
+        ...
+
+    async def estimate_weight(self, call, keypair, *, period: Optional[int] = None) -> dict:
         """The dispatch weight ``{ref_time, proof_size}`` of a call."""
         ...
 
@@ -170,12 +268,49 @@ class Substrate(Protocol):
 
     # Writes ---------------------------------------------------------------------
 
-    async def mev_next_key(self) -> Optional[bytes]:
-        """The MEV Shield ML-KEM-768 public key from ``NextKey`` storage, if active."""
+    async def mev_next_key(self) -> Optional[tuple[bytes, int]]:
+        """The MEV Shield ML-KEM-768 ``NextKey`` and the block it expires at, if active."""
         ...
 
-    async def sign_extrinsic(self, call, keypair, *, nonce: int, period: int) -> tuple[bytes, str]:
-        """A signed extrinsic's (raw bytes, 0x-hex hash), without submitting."""
+    async def prepare_hashed_snapshot(
+        self, keypair, *, reserve_nonces=False, call: Any = None
+    ) -> HashedSigningSnapshot:
+        """A finalized authority snapshot for a paired Shield authorization."""
+        ...
+
+    async def reserve_nonce_pair(self, address: str) -> int:
+        """Reserve consecutive carrier and inner nonces for a Shield submission."""
+        ...
+
+    def release_nonce_reservation(self, address: str, first: int, count: int) -> None:
+        """Release a known abandoned local reservation without clearing other signers."""
+        ...
+
+    async def sign_extrinsic(
+        self,
+        call,
+        keypair,
+        *,
+        nonce: int,
+        period: int,
+        era_start: Optional[int] = None,
+        era_start_hash: Optional[str] = None,
+        hashed_generation_offset: int = 0,
+        expected_spec_version: int | None = None,
+        shield_nonce_reserved: bool = False,
+        hashed_signing_snapshot: Optional[HashedSigningSnapshot] = None,
+    ) -> tuple[bytes, str]:
+        """A signed extrinsic's (raw bytes, 0x-hex hash), without submitting.
+
+        ``era_start`` is the block the mortal era counts from (default: the
+        finalized head)."""
+        ...
+
+    async def find_extrinsic(
+        self, extrinsic_hash: str, block_hash: str
+    ) -> Optional[ExtrinsicResult]:
+        """The resolved outcome of an extrinsic included in a specific block,
+        located by its hash, or None when the block does not carry it."""
         ...
 
     async def prepare(
@@ -188,8 +323,21 @@ class Substrate(Protocol):
         period: Optional[int] = DEFAULT_ERA_PERIOD,
         tip: int = 0,
         metadata_hash: Optional[bytes] = None,
+        pq_migration: bool = False,
     ) -> UnsignedExtrinsic:
         """An unsigned extrinsic for out-of-process signing (no key material)."""
+        ...
+
+    async def prepare_mldsa(
+        self,
+        call,
+        *,
+        descriptor: bytes,
+        period: Optional[int] = DEFAULT_ERA_PERIOD,
+        tip: int = 0,
+        metadata_hash: Optional[bytes] = None,
+    ):
+        """A versioned complete-payload request for an ML-DSA-capable offline signer."""
         ...
 
     async def submit_signature(
@@ -210,6 +358,13 @@ class Substrate(Protocol):
         *,
         nonce: Optional[int] = None,
         period: Optional[int] = DEFAULT_ERA_PERIOD,
+        era_start: Optional[int] = None,
+        era_start_hash: Optional[str] = None,
+        hashed_signing_snapshot: Optional[HashedSigningSnapshot] = None,
+        shield_key_expires_at: Optional[int] = None,
+        shield_key: Optional[bytes] = None,
+        expected_spec_version: int | None = None,
+        shield_nonce_reserved: bool = False,
         wait_for_inclusion: bool = True,
         wait_for_finalization: bool = True,
     ) -> ExtrinsicResult:
@@ -229,7 +384,7 @@ class Substrate(Protocol):
 
     # Multisig ---------------------------------------------------------------------
 
-    def multisig_account(self, signatories: list[str], threshold: int):
+    def multisig_account(self, signatories: list[str], threshold: int, *, account_mode="legacy"):
         """Derive the deterministic multisig ``MultiAccountId`` for a signer set."""
         ...
 
@@ -241,6 +396,8 @@ class Substrate(Protocol):
         *,
         wait_for_inclusion: bool = True,
         wait_for_finalization: bool = True,
+        expected_timepoint=...,
+        expected_spec_version: int | None = None,
     ) -> ExtrinsicResult:
         """Record one signatory's approval of ``call`` for a multisig account."""
         ...
@@ -300,7 +457,12 @@ class RpcSubstrate:
         if self._substrate is not None:
             return
         substrate = self._interface(self.endpoint, self.fallback_endpoints)
-        await substrate.initialize()
+        try:
+            await substrate.initialize()
+        except (SubstrateRequestException, ConnectionError, TimeoutError, OSError) as error:
+            with contextlib.suppress(Exception):
+                await substrate.close()
+            raise _public_rpc_error(error) from error
         self._substrate = substrate
 
     async def _archive(self) -> Optional[SubstrateConnection]:
@@ -311,7 +473,12 @@ class RpcSubstrate:
             if self._archive_substrate is None:
                 primary, *fallbacks = self.archive_endpoints
                 substrate = self._interface(primary, fallbacks)
-                await substrate.initialize()
+                try:
+                    await substrate.initialize()
+                except (SubstrateRequestException, ConnectionError, TimeoutError, OSError) as error:
+                    with contextlib.suppress(Exception):
+                        await substrate.close()
+                    raise _public_rpc_error(error) from error
                 self._archive_substrate = substrate
         return self._archive_substrate
 
@@ -332,7 +499,7 @@ class RpcSubstrate:
                     raise
                 return await op(archive)
         except SubstrateRequestException as error:
-            raise chain_error_from_substrate_request(error) from error
+            raise _public_request_error(error) from error
 
     async def close(self) -> None:
         if self._substrate is not None:
@@ -349,8 +516,15 @@ class RpcSubstrate:
             return await self._read(lambda raw: raw.get_chain_head())
         return await self._read(lambda raw: raw.get_block_hash(block))
 
+    async def chain_type(self) -> str:
+        kind = await self._read(lambda raw: raw.rpc_request("system_chainType"))
+        return kind if isinstance(kind, str) else "Custom"
+
     async def block_number(self) -> int:
         return await self._read(lambda raw: raw.get_block_number(None))
+
+    async def finalized_block_number(self) -> int:
+        return await self._read(lambda raw: raw.get_finalized_block_number())
 
     async def block_time(self) -> float:
         """Seconds per block, from the chain's ``Aura.SlotDuration`` constant.
@@ -364,14 +538,15 @@ class RpcSubstrate:
             self._block_time = int(await self.constant("Aura", "SlotDuration")) / 1000.0
         return self._block_time
 
-    async def spec_version(self) -> int:
+    async def spec_version(self, block_hash: Optional[str] = None) -> int:
         """The connected runtime's ``spec_version``.
 
         Read from the transport's head codec (TTL-validated against
         ``state_getRuntimeVersion``), so a runtime upgrade mid-session is
-        picked up within about a block.
+        picked up within about a block. With ``block_hash`` it is the runtime in the
+        state of that block, which executes the next block.
         """
-        return await self._read(lambda raw: raw.runtime_spec_version())
+        return await self._read(lambda raw: raw.runtime_spec_version(block_hash))
 
     async def get_block(
         self, block_number: Optional[int] = None, block_hash: Optional[str] = None
@@ -401,6 +576,28 @@ class RpcSubstrate:
     ) -> Any:
         return await self._read(
             lambda raw: raw.query(module, storage_function, params or [], block_hash)
+        )
+
+    async def storage_exists(
+        self,
+        module: str,
+        storage_function: str,
+        params: Optional[list] = None,
+        block_hash: Optional[str] = None,
+    ) -> bool:
+        return await self._read(
+            lambda raw: raw.storage_exists(module, storage_function, params or [], block_hash)
+        )
+
+    async def map_has_entries(
+        self,
+        module: str,
+        storage_function: str,
+        params: list,
+        block_hash: Optional[str] = None,
+    ) -> bool:
+        return await self._read(
+            lambda raw: raw.map_has_entries(module, storage_function, params, block_hash)
         )
 
     async def query_map(
@@ -446,8 +643,8 @@ class RpcSubstrate:
     ) -> Any:
         return await self._read(lambda raw: raw.runtime_call(api, method, params, block_hash))
 
-    async def constant(self, module: str, name: str) -> Any:
-        return await self._read(lambda raw: raw.get_constant(module, name))
+    async def constant(self, module: str, name: str, block_hash: Optional[str] = None) -> Any:
+        return await self._read(lambda raw: raw.get_constant(module, name, block_hash))
 
     async def decode_scale(self, type_string: str, data: Any) -> Any:
         """Decode SCALE-encoded bytes (or 0x-hex) against the connected runtime's types.
@@ -456,6 +653,11 @@ class RpcSubstrate:
         multisig or timelock carries around, as a plain decoded dict.
         """
         return await self._read(lambda raw: raw.decode_scale(type_string, data))
+
+    async def decode_commitment_registration(
+        self, data: Any, block_hash: Optional[str] = None
+    ) -> Any:
+        return await self._read(lambda raw: raw.decode_commitment_registration(data, block_hash))
 
     async def blocks(self, *, finalized: bool = False) -> AsyncIterator[dict]:
         """Stream decoded block headers as they are produced (or finalized).
@@ -467,14 +669,22 @@ class RpcSubstrate:
             async for header in self.raw.subscribe_heads(finalized=finalized):
                 yield {"header": header}
         except SubstrateRequestException as error:
-            raise chain_error_from_substrate_request(error) from error
+            raise _public_request_error(error) from error
 
     async def events(self, block_hash: Optional[str] = None) -> list[dict]:
         """Decoded ``System.Events`` records for a block."""
         return await self._read(lambda raw: raw.get_events(block_hash))
 
     async def compose(self, call):
-        """Compose a chain call from a generated ``Call`` (module, function, params)."""
+        """Compose a generated call, preserving an already-composed call's bytes.
+
+        Helpers such as multisig protection return CallBytes. Reusing those
+        exact bytes is essential when collecting approvals for a pinned hash.
+        """
+        if isinstance(call, CallBytes):
+            if call.spec_version != await self.spec_version():
+                raise ValueError("runtime changed since call composition; compose and review again")
+            return call
         module, function, params = call
         return await self._read(
             lambda raw: raw.compose_call(
@@ -482,15 +692,39 @@ class RpcSubstrate:
             )
         )
 
-    async def estimate_fee(self, call, keypair) -> Balance:
+    async def estimate_fee(
+        self, call, keypair, *, period: Optional[int] = DEFAULT_ERA_PERIOD
+    ) -> Balance:
         """Estimate the fee for a call without submitting it (no signature needed)."""
-        info = await self._read(lambda raw: raw.get_payment_info(call, keypair))
+        era = {"period": period} if period is not None else None
+        info = await self._read(lambda raw: raw.get_payment_info(call, keypair, era=era))
         fee = info.get("partial_fee", info.get("partialFee", 0))
         return Balance.from_rao(int(fee))
 
-    async def estimate_weight(self, call, keypair) -> dict:
+    async def estimate_shielded_carrier_fee(
+        self,
+        call,
+        keypair,
+        *,
+        period: int,
+        carrier_real: Optional[str] = None,
+        carrier_proxy_type: Optional[str] = None,
+    ) -> Balance:
+        carrier = (
+            {}
+            if carrier_real is None
+            else {"carrier_real": carrier_real, "carrier_proxy_type": carrier_proxy_type}
+        )
+        info = await self._read(
+            lambda raw: raw.get_shielded_payment_info(call, keypair, period=period, **carrier)
+        )
+        fee = info.get("partial_fee", info.get("partialFee", 0))
+        return Balance.from_rao(int(fee))
+
+    async def estimate_weight(self, call, keypair, *, period: Optional[int] = None) -> dict:
         """The dispatch weight ``{ref_time, proof_size}`` of a call, for multisig max_weight."""
-        info = await self._read(lambda raw: raw.get_payment_info(call, keypair))
+        era = {"period": period} if period is not None else None
+        info = await self._read(lambda raw: raw.get_payment_info(call, keypair, era=era))
         weight = info.get("weight") or {}
         return {
             "ref_time": int(weight.get("ref_time", 0)),
@@ -499,29 +733,104 @@ class RpcSubstrate:
 
     async def account_next_index(self, address: str) -> int:
         """Next valid nonce for an account, including transactions in the pool."""
-        return await self._read(lambda raw: raw.get_account_next_index(address))
+        # Other clients and Shield inner transactions may advance the account.
+        # This is a read, not a reservation from the local pipelining cache.
+        return await self._read(lambda raw: raw.get_account_next_index(address, use_cache=False))
 
     # Writes -----------------------------------------------------------------
 
-    async def mev_next_key(self) -> Optional[bytes]:
-        """The MEV Shield ML-KEM-768 public key from ``NextKey`` storage (rotates per block)."""
-        value = await self.query("MevShield", "NextKey")
+    async def mev_next_key(self) -> Optional[tuple[bytes, int]]:
+        """The MEV Shield ML-KEM-768 ``NextKey`` and its ``NextKeyExpiresAt`` (exclusive),
+        read at one block. The key rotates every block."""
+        head = await self.block_hash()
+        value = await self.query("MevShield", "NextKey", block_hash=head)
         if not value:
             return None
-        if isinstance(value, str):
-            return bytes.fromhex(value.removeprefix("0x"))
-        return bytes(value)
+        expires_at = await self.query("MevShield", "NextKeyExpiresAt", block_hash=head)
+        if expires_at is None:
+            # The pallet sets both together; a key without one cannot be used safely.
+            raise ChainError("MEV Shield NextKey has no NextKeyExpiresAt")
+        key = bytes.fromhex(value.removeprefix("0x")) if isinstance(value, str) else bytes(value)
+        return key, int(expires_at)
 
-    async def sign_extrinsic(self, call, keypair, *, nonce: int, period: int) -> tuple[bytes, str]:
+    async def prepare_hashed_snapshot(
+        self, keypair, *, reserve_nonces=False, call: Any = None
+    ) -> HashedSigningSnapshot:
+        return await self._read(
+            lambda raw: raw.prepare_hashed_snapshot(
+                keypair, reserve_nonces=reserve_nonces, call=call
+            )
+        )
+
+    async def reserve_nonce_pair(self, address: str) -> int:
+        return await self._read(lambda raw: raw.reserve_nonces(address, 2))
+
+    def release_nonce_reservation(self, address: str, first: int, count: int) -> None:
+        self.raw.release_nonce_reservation(address, first, count)
+
+    async def sign_extrinsic(
+        self,
+        call,
+        keypair,
+        *,
+        nonce: int,
+        period: int,
+        era_start: Optional[int] = None,
+        era_start_hash: Optional[str] = None,
+        hashed_generation_offset: int = 0,
+        expected_spec_version: int | None = None,
+        shield_nonce_reserved: bool = False,
+        hashed_signing_snapshot: Optional[HashedSigningSnapshot] = None,
+    ) -> tuple[bytes, str]:
         """Create a signed extrinsic and return its (raw bytes, 0x-hex hash) without submitting.
 
         Used to build the inner extrinsic for MEV-shielded submission, which is
         encrypted and carried inside ``MevShield.submit_encrypted``.
         """
-        extrinsic = await self.raw.create_signed_extrinsic(
-            call, keypair, nonce=nonce, era={"period": period}
+        guard: _SigningRuntime = (
+            {}
+            if expected_spec_version is None
+            else {"expected_spec_version": expected_spec_version}
         )
+        try:
+            if shield_nonce_reserved:
+                extrinsic = await self.raw.sign_without_nonce_tracking(
+                    call, keypair, nonce=nonce, era=_era(period, era_start, era_start_hash), **guard
+                )
+            else:
+                extrinsic = await self.raw.create_signed_extrinsic(
+                    call,
+                    keypair,
+                    nonce=nonce,
+                    era=_era(period, era_start, era_start_hash),
+                    hashed_generation_offset=hashed_generation_offset,
+                    **guard,
+                    **(
+                        {"hashed_signing_snapshot": hashed_signing_snapshot}
+                        if hashed_signing_snapshot is not None
+                        else {}
+                    ),
+                )
+        except SubstrateRequestException as error:
+            raise _public_request_error(error) from error
         return extrinsic.data, extrinsic.extrinsic_hash
+
+    async def find_extrinsic(
+        self, extrinsic_hash: str, block_hash: str
+    ) -> Optional[ExtrinsicResult]:
+        """Locate an extrinsic by hash in ``block_hash`` and resolve its outcome.
+
+        Used to follow a MEV-shielded submission to its decrypted inner
+        extrinsic, which the block author includes separately from the
+        watched carrier. Returns None when the block does not carry it.
+        """
+        try:
+            report = await self.raw.resolve_extrinsic(extrinsic_hash, block_hash)
+        except ExtrinsicNotFound:
+            return None
+        except SubstrateRequestException as error:
+            raise _public_request_error(error) from error
+        return self._result_from_report(report, True)
 
     async def submit(
         self,
@@ -530,6 +839,13 @@ class RpcSubstrate:
         *,
         nonce: Optional[int] = None,
         period: Optional[int] = DEFAULT_ERA_PERIOD,
+        era_start: Optional[int] = None,
+        era_start_hash: Optional[str] = None,
+        hashed_signing_snapshot: Optional[HashedSigningSnapshot] = None,
+        shield_key_expires_at: Optional[int] = None,
+        shield_key: Optional[bytes] = None,
+        expected_spec_version: int | None = None,
+        shield_nonce_reserved: bool = False,
         wait_for_inclusion: bool = True,
         wait_for_finalization: bool = True,
     ) -> ExtrinsicResult:
@@ -537,27 +853,137 @@ class RpcSubstrate:
 
         The nonce is fetched via ``get_account_next_index`` (unless one is passed
         explicitly, as for MEV-shielded submission where the outer/inner nonces must
-        be pinned) so the outer/inner nonces of a call are deterministic. On any
-        submission failure the account's cached next-index is cleared, because a
-        failed submit does not consume the nonce on-chain and a stale cached value
-        would wedge every subsequent submit for that account into future-nonce limbo.
+        be pinned) so the outer/inner nonces of a call are deterministic. Each attempt
+        releases only the nonces it reserved on a definite failure, preserving
+        other pending submissions, including a Shield transaction's hidden inner.
+        A Shield carrier passes ``shield_key_expires_at``; the height and key
+        checks must leave time for admission before it is broadcast.
         """
+        address = keypair.ss58_address
+        shielded = shield_key_expires_at is not None
+        stateless = is_stateless_pq(keypair)
+        classical = keypair.crypto_type not in REGISTERED_CRYPTO_TYPES
+        ordinary_classical = classical and not shielded and hashed_signing_snapshot is None
+        reservation = None
+        replacement = None
+        guard: _SigningRuntime = (
+            {}
+            if expected_spec_version is None
+            else {"expected_spec_version": expected_spec_version}
+        )
+        will_broadcast = False
+        if hashed_signing_snapshot is not None and stateless:
+            reservation = (hashed_signing_snapshot.nonce, 2)
+        elif shield_nonce_reserved:
+            if nonce is None:
+                raise ValueError("a Shield nonce reservation requires the carrier nonce")
+            reservation = (nonce, 2)
         try:
-            extrinsic = await self.raw.create_signed_extrinsic(
-                call,
-                keypair,
-                nonce=nonce,
-                era={"period": period} if period is not None else None,
+            tracks_native_nonce = stateless or ordinary_classical
+            explicit_nonce = tracks_native_nonce and reservation is None and nonce is not None
+            if tracks_native_nonce and reservation is None:
+                if nonce is None:
+                    nonce = await self.raw.reserve_nonces(address, 1)
+                    reservation = (nonce, 1)
+                elif await self.raw.pin_unreserved_nonce(address, nonce):
+                    reservation = (nonce, 1)
+                else:
+                    replacement = self.raw.track_nonce_replacement(address, nonce)
+            era = _era(period, era_start, era_start_hash) if period is not None else None
+            if nonce is not None and (
+                shield_nonce_reserved or ordinary_classical or explicit_nonce
+            ):
+                extrinsic = await self.raw.sign_without_nonce_tracking(
+                    call, keypair, nonce=nonce, era=era, **guard
+                )
+            else:
+                extrinsic = await self.raw.create_signed_extrinsic(
+                    call,
+                    keypair,
+                    nonce=nonce,
+                    era=era,
+                    **guard,
+                    **({"nonce_reserved": True} if reservation is not None and stateless else {}),
+                    **(
+                        {"hashed_signing_snapshot": hashed_signing_snapshot}
+                        if hashed_signing_snapshot is not None
+                        else {}
+                    ),
+                )
+            expired = shield_key_expires_at is not None and not await self._shield_carrier_has_time(
+                shield_key_expires_at, shield_key
             )
+            will_broadcast = not expired
         except Exception as error:
-            # Signing may already have consumed a cached nonce; see _failed_submit.
-            return self._failed_submit(error, keypair.ss58_address)
-        return await self._submit_and_report(
+            # This includes timing RPC failures after signing. The author RPC
+            # has not been called, so the caller can safely release its queue entry.
+            try:
+                result = self._failed_submit(
+                    error,
+                    address,
+                    reservation=reservation,
+                )
+            except BittensorError as failure:
+                if shielded:
+                    failure.submission_not_broadcast = True
+                raise
+            if shielded:
+                result.data["submission_not_broadcast"] = True
+            return result
+        except BaseException as error:
+            # Cancelled during signing or the pre-broadcast checks.
+            self._abandon_nonce(address, reservation)
+            if shielded:
+                error.submission_not_broadcast = True
+            raise
+        finally:
+            if not will_broadcast and replacement is not None and nonce is not None:
+                self.raw.finish_nonce_replacement(address, nonce, replacement, None, rejected=True)
+        if expired:
+            self._abandon_nonce(address, reservation)
+            message = (
+                "the MEV Shield carrier missed its expected inclusion window; "
+                "nothing was broadcast — submit again"
+            )
+            return ExtrinsicResult(
+                success=False,
+                message=message,
+                error=ChainError(message, "ShieldKeyExpired", ErrorCode.EXPIRED),
+                data={"submission_not_broadcast": True},
+            )
+        result = await self._submit_and_report(
             extrinsic,
-            signer_address=keypair.ss58_address,
+            signer_address=address,
             wait_for_inclusion=wait_for_inclusion,
             wait_for_finalization=wait_for_finalization,
+            reservation=reservation,
+            pending_replacement=(nonce, replacement)
+            if nonce is not None and replacement is not None
+            else None,
         )
+
+        if shielded and isinstance(extrinsic, SignedExtrinsic):
+            result.data["shield_carrier_extrinsic_hash"] = extrinsic.extrinsic_hash
+        return result
+
+    async def _shield_carrier_has_time(
+        self, expires_at: int, shield_key: Optional[bytes] = None
+    ) -> bool:
+        head = await self.block_hash()
+        height = await self.raw.get_block_number(head)
+        remaining = expires_at - 1 - height
+        if remaining not in (1, 2):
+            return False
+        if shield_key is None:
+            return True
+        item = "PendingKey" if remaining == 1 else "NextKey"
+        value = await self.query("MevShield", item, block_hash=head)
+        if value is None:
+            return False
+        current_key = (
+            bytes.fromhex(value.removeprefix("0x")) if isinstance(value, str) else bytes(value)
+        )
+        return current_key == shield_key
 
     async def prepare(
         self,
@@ -569,6 +995,7 @@ class RpcSubstrate:
         period: Optional[int] = DEFAULT_ERA_PERIOD,
         tip: int = 0,
         metadata_hash: Optional[bytes] = None,
+        pq_migration: bool = False,
     ) -> UnsignedExtrinsic:
         """An unsigned extrinsic for out-of-process signing.
 
@@ -586,9 +1013,27 @@ class RpcSubstrate:
                 era={"period": period} if period is not None else None,
                 tip=tip,
                 metadata_hash=metadata_hash,
+                pq_migration=pq_migration,
             )
         except SubstrateRequestException as error:
-            raise chain_error_from_substrate_request(error) from error
+            raise _public_request_error(error) from error
+
+    async def prepare_mldsa(
+        self,
+        call,
+        *,
+        descriptor: bytes,
+        period: Optional[int] = DEFAULT_ERA_PERIOD,
+        tip: int = 0,
+        metadata_hash: Optional[bytes] = None,
+    ):
+        return await self.raw.prepare_mldsa_unsigned(
+            call,
+            descriptor=descriptor,
+            era={"period": period} if period is not None else None,
+            tip=tip,
+            metadata_hash=metadata_hash,
+        )
 
     async def submit_signature(
         self,
@@ -603,7 +1048,7 @@ class RpcSubstrate:
         try:
             extrinsic = await self.raw.attach_signature(unsigned, signature)
         except SubstrateRequestException as error:
-            raise chain_error_from_substrate_request(error) from error
+            raise _public_request_error(error) from error
         return await self._submit_and_report(
             extrinsic,
             signer_address=unsigned.address,
@@ -621,9 +1066,8 @@ class RpcSubstrate:
     ) -> ExtrinsicResult:
         """Submit an already-signed extrinsic and return a typed result.
 
-        Used when the extrinsic is built elsewhere (e.g. a multisig approval), so
-        the same outcome decoding and nonce-cache hygiene as :meth:`submit`
-        apply without this layer re-signing the call.
+        This layer decodes the outcome without re-signing the call or assuming
+        ownership of a nonce reserved by its caller.
         """
         return await self._submit_and_report(
             extrinsic,
@@ -639,8 +1083,26 @@ class RpcSubstrate:
         signer_address: str,
         wait_for_inclusion: bool,
         wait_for_finalization: bool,
+        reservation: Optional[tuple[int, int]] = None,
+        pending_replacement: tuple[int, NonceReplacements] | None = None,
     ) -> ExtrinsicResult:
         """Submit a signed extrinsic and decode the outcome."""
+        tracking = None
+        replacement = None
+        nonce = getattr(extrinsic, "nonce", None)
+        deadline = getattr(extrinsic, "mortal_era_deadline", None)
+        if reservation is not None and isinstance(extrinsic, SignedExtrinsic):
+            tracking = self.raw.track_mortal_nonces(signer_address, *reservation, deadline)
+        elif pending_replacement is not None:
+            nonce, replacement = pending_replacement
+        elif isinstance(nonce, int):
+            replacement = self.raw.track_nonce_replacement(signer_address, nonce)
+        rejected = False
+        waited = wait_for_inclusion or wait_for_finalization
+        track_inner = None
+        if tracking is not None and reservation is not None and reservation[1] == 2 and waited:
+            track_inner = self.raw.shield_inner_observer(signer_address, reservation[0] + 1)
+        handoff = False
         try:
             report = await self.raw.submit_extrinsic(
                 extrinsic,
@@ -648,19 +1110,57 @@ class RpcSubstrate:
                 wait_for_finalization=wait_for_finalization,
             )
         except Exception as error:
-            return self._failed_submit(error, signer_address)
-        return self._result_from_report(report, wait_for_inclusion or wait_for_finalization)
+            rejected = isinstance(error, ExtrinsicSubmissionRejected)
+            return self._failed_submit(
+                error,
+                signer_address,
+                reservation=reservation,
+                release_reservation=rejected,
+            )
+        else:
+            result = self._result_from_report(report, waited)
+            may_have_inner = result.success or (
+                result.error is not None and result.error.name == "CallFiltered"
+            )
+            if tracking is not None and track_inner is not None and may_have_inner:
+                result = replace(
+                    result,
+                    _finish_shield_receipt=tracking.finish,
+                    _record_shield_inner=track_inner,
+                )
+                handoff = True
+            return result
+        finally:
+            if tracking is not None and not handoff:
+                tracking.finish()
+            if replacement is not None and isinstance(nonce, int):
+                self.raw.finish_nonce_replacement(
+                    signer_address, nonce, replacement, deadline, rejected=rejected
+                )
 
-    def _failed_submit(self, error: Exception, signer_address: str) -> ExtrinsicResult:
+    def _abandon_nonce(self, address: str, reservation: Optional[tuple[int, int]]) -> None:
+        """Return the nonces of an extrinsic known to be out of the pool."""
+        if reservation is not None:
+            self.release_nonce_reservation(address, *reservation)
+
+    def _failed_submit(
+        self,
+        error: Exception,
+        signer_address: str,
+        *,
+        reservation=None,
+        release_reservation=True,
+    ) -> ExtrinsicResult:
         """Translate a failure between signing and inclusion into the write contract.
 
-        Any such failure (RPC rejection, dropped websocket, cancellation)
-        leaves the nonce unconsumed on-chain, so the signer's cached next-index
-        is cleared — a stale value would wedge every subsequent submit for
-        that account into future-nonce limbo. Chain-side rejections become a
-        failed :class:`ExtrinsicResult`; anything else raises :class:`ChainError`.
+        A disconnected submission keeps a potentially pending nonce reserved.
+        An external extrinsic has no owned reservation. RPC failures become
+        a failed result, with an explicit flag when admission is unknown.
         """
-        self.raw.clear_nonce_cache_for_account(signer_address)
+        if release_reservation:
+            self._abandon_nonce(signer_address, reservation)
+        if isinstance(error, (RpcPolicyRejection, MaxRetriesExceeded)):
+            raise _public_rpc_error(error) from error
         if not isinstance(error, SubstrateRequestException):
             raise ChainError(str(error)) from error
         chain_error = chain_error_from_substrate_request(error)
@@ -668,6 +1168,7 @@ class RpcSubstrate:
             success=False,
             message=chain_error.message,
             error=chain_error,
+            data={"submission_outcome_unknown": True} if not release_reservation else {},
         )
 
     def _result_from_report(self, report: InclusionReport, waited: bool) -> ExtrinsicResult:
@@ -680,6 +1181,11 @@ class RpcSubstrate:
             # Index zero-padded to 4 digits, as explorers render it.
             extrinsic_id = f"{report.block_number}-{report.extrinsic_idx:04d}"
         explorer = explorer_extrinsic_url(self.endpoint, extrinsic_id) if extrinsic_id else None
+        fee = (
+            Balance.from_rao(report.total_fee_amount)
+            if report.total_fee_amount is not None
+            else None
+        )
 
         if report.is_success:
             return ExtrinsicResult(
@@ -688,7 +1194,7 @@ class RpcSubstrate:
                 block_hash=report.block_hash,
                 extrinsic_id=extrinsic_id,
                 explorer_url=explorer,
-                fee=Balance.from_rao(report.total_fee_amount or 0),
+                fee=fee,
                 events=list(report.triggered_events),
             )
 
@@ -706,14 +1212,18 @@ class RpcSubstrate:
             block_hash=report.block_hash,
             extrinsic_id=extrinsic_id,
             explorer_url=explorer,
+            fee=fee,
+            events=list(report.triggered_events),
             error=ChainError(text, name),
         )
 
     # Multisig ---------------------------------------------------------------
 
-    def multisig_account(self, signatories: list[str], threshold: int) -> MultisigAccount:
+    def multisig_account(
+        self, signatories: list[str], threshold: int, *, account_mode="legacy"
+    ) -> MultisigAccount:
         """Derive the deterministic multisig account for a signer set."""
-        return self.raw.generate_multisig_account(signatories, threshold)
+        return self.raw.generate_multisig_account(signatories, threshold, account_mode=account_mode)
 
     async def submit_multisig(
         self,
@@ -723,6 +1233,8 @@ class RpcSubstrate:
         *,
         wait_for_inclusion: bool = True,
         wait_for_finalization: bool = True,
+        expected_timepoint=...,
+        expected_spec_version: int | None = None,
     ) -> ExtrinsicResult:
         """Record one signatory's approval of ``call`` for a multisig account.
 
@@ -731,16 +1243,43 @@ class RpcSubstrate:
         timepoint when the operation is already open. ``call`` must be a
         composed call (see :meth:`compose`).
         """
+        address = keypair.ss58_address
+        reservation = None
         try:
-            extrinsic = await self.raw.create_multisig_extrinsic(call, keypair, multisig_account)
-        except SubstrateRequestException as error:
-            raise chain_error_from_substrate_request(error) from error
-        return await self.submit_signed(
+            guard = {} if expected_timepoint is ... else {"expected_timepoint": expected_timepoint}
+            if expected_spec_version is not None:
+                guard["expected_spec_version"] = expected_spec_version
+            if is_stateless_pq(keypair) or keypair.crypto_type not in REGISTERED_CRYPTO_TYPES:
+                nonce = await self.raw.reserve_nonces(address, 1)
+                reservation = (nonce, 1)
+                guard["nonce"] = nonce
+                guard["era"] = {"period": DEFAULT_ERA_PERIOD}
+                guard["nonce_reserved"] = True
+            extrinsic = await self.raw.create_multisig_extrinsic(
+                call, keypair, multisig_account, **guard
+            )
+        except BaseException as error:
+            self._abandon_nonce(address, reservation)
+            if isinstance(error, SubstrateRequestException):
+                raise _public_request_error(error) from error
+            raise
+        return await self._submit_and_report(
             extrinsic,
-            keypair,
+            signer_address=address,
             wait_for_inclusion=wait_for_inclusion,
             wait_for_finalization=wait_for_finalization,
+            reservation=reservation,
         )
+
+
+def _era(period: int, era_start: Optional[int], era_start_hash: Optional[str]) -> dict:
+    """A mortal era of ``period`` blocks, optionally with a pinned birth hash."""
+    era = {"period": period}
+    if era_start is not None:
+        era["current"] = era_start
+    if era_start_hash is not None:
+        era["birth_hash"] = era_start_hash
+    return era
 
 
 def _unwrap_key(key):

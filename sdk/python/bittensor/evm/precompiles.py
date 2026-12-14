@@ -66,7 +66,7 @@ PRECOMPILES: dict[str, Precompile] = {
             "balance-transfer",
             2048,
             "balanceTransfer.json",
-            "Send TAO from an EVM account to any ss58 address (payable transfer(bytes32 pubkey)).",
+            "Transfer TAO from an EVM account to an ss58 account.",
         ),
         Precompile(
             "staking",
@@ -109,7 +109,7 @@ PRECOMPILES: dict[str, Precompile] = {
             "alpha",
             2056,
             "alpha.json",
-            "Subnet alpha token info: prices, pool reserves, and alpha amounts.",
+            "Subnet Alpha pools, prices, issuance, emissions, and owner configuration.",
         ),
         Precompile(
             "crowdloan",
@@ -127,7 +127,7 @@ PRECOMPILES: dict[str, Precompile] = {
             "proxy",
             2059,
             "proxy.json",
-            "Add/remove proxy delegations from EVM.",
+            "Manage proxy delegations and delayed proxy announcements from EVM.",
         ),
         Precompile(
             "address-mapping",
@@ -145,7 +145,44 @@ PRECOMPILES: dict[str, Precompile] = {
             "balance",
             2062,
             "balance.json",
-            "Read native free TAO balance for any ss58 coldkey (getFreeBalance(bytes32) -> rao).",
+            "Read free TAO balances and dispatch signed Balances operations.",
+        ),
+        Precompile(
+            "scheduler",
+            2063,
+            "scheduler.json",
+            "Read stable metadata for scheduled runtime calls.",
+        ),
+        Precompile(
+            "drand",
+            2064,
+            "drand.json",
+            "Read stored Drand beacon configuration and pulse data.",
+        ),
+        Precompile(
+            "timestamp",
+            2065,
+            "timestamp.json",
+            "Read the runtime timestamp and its per-block update state.",
+        ),
+        Precompile(
+            "runtime-configuration",
+            2066,
+            "runtimeConfiguration.json",
+            "Read stable global runtime configuration.",
+        ),
+        Precompile(
+            "precompile-registry",
+            2067,
+            "registry.json",
+            "Inspect precompile lifecycle and operational availability.",
+        ),
+        Precompile(
+            "gamma",
+            2068,
+            "gamma.json",
+            "Mint, hold, move, send and spend gamma and set services; read deposits, balances, "
+            "spends and services.",
         ),
         Precompile(
             "ed25519-verify",
@@ -169,6 +206,10 @@ DEPRECATED_FUNCTIONS: dict[str, dict[str, str]] = {
         "getRank": "always returns 0 on chain; derive standing from getIncentive",
         "getTrust": "always returns 0 on chain; trust is no longer computed",
     },
+    "neuron": {
+        "announceColdkeySwap": "always fails on chain; use swapColdkey",
+        "announceColdkeySwapV2": "always fails on chain; use swapColdkey",
+    },
 }
 
 # For state-changing functions: the substrate role the caller's ss58 mirror
@@ -185,6 +226,7 @@ CALLER_ROLES: dict[str, dict[str, str]] = {
         "removeStakeFull": "coldkey (must own the stake)",
         "removeStakeFullLimit": "coldkey (must own the stake)",
         "moveStake": "coldkey (must own the stake)",
+        "moveStakeLimit": "coldkey (must own the stake)",
         "transferStake": "coldkey (must own the stake)",
         "burnAlpha": "coldkey (must own the stake)",
         "addProxy": "delegating coldkey",
@@ -202,6 +244,7 @@ CALLER_ROLES: dict[str, dict[str, str]] = {
         "serveAxon": "hotkey (must be the registered hotkey)",
         "serveAxonTls": "hotkey (must be the registered hotkey)",
         "servePrometheus": "hotkey (must be the registered hotkey)",
+        "swapColdkey": "coldkey (moves everything it owns to the new coldkey)",
     },
     "subnet": {
         "registerNetwork": "subnet owner coldkey (becomes the owner)",
@@ -209,6 +252,18 @@ CALLER_ROLES: dict[str, dict[str, str]] = {
     "proxy": {
         "addProxy": "delegating account",
         "removeProxy": "delegating account",
+    },
+    "gamma": {
+        "mintGamma": "coldkey (pays the TAO, owns the gamma)",
+        "mintGammaWithStake": "coldkey (must own the stake, owns the gamma)",
+        "moveGamma": "coldkey (must own the deposit)",
+        "closeGammaDeposit": "coldkey (must own the deposit)",
+        "setGammaDepositDailySpendCap": "coldkey (must own the deposit)",
+        "depositGamma": "coldkey (must hold the balance)",
+        "withdrawGamma": "coldkey (must own the deposit)",
+        "transferGamma": "sending coldkey (must hold the gamma)",
+        "spendGamma": "hotkey (spends the deposit at its own address)",
+        "setService": "coldkey (must own the hotkey)",
     },
 }
 
@@ -225,8 +280,23 @@ _RAO_PARAM_NAMES = frozenset(
         "tao",
         "alpha",
         "amountRao",
+        "alphaAmount",
     }
 )
+
+
+# Gamma-denominated parameters (10^9 units per gamma, one gamma per US dollar), by
+# function; they take precedence over the rao names above.
+_GAMMA_PARAMS: dict[str, frozenset[str]] = {
+    "mintGamma": frozenset({"minAmountOut", "dailySpendCap"}),
+    "mintGammaWithStake": frozenset({"minAmountOut", "dailySpendCap"}),
+    "moveGamma": frozenset({"amount"}),
+    "setGammaDepositDailySpendCap": frozenset({"dailySpendCap"}),
+    "spendGamma": frozenset({"amount"}),
+    "depositGamma": frozenset({"amount", "dailySpendCap"}),
+    "withdrawGamma": frozenset({"amount"}),
+    "transferGamma": frozenset({"amount"}),
+}
 
 
 def function_deprecation(precompile_name: str, function_name: str) -> "str | None":
@@ -243,9 +313,11 @@ def describe_arguments(fn_abi: dict, args: "list[Any]") -> dict[str, str]:
     """Human-readable echo of coerced call arguments for a preview.
 
     ``bytes32`` key parameters are shown with their ss58 form; uint parameters
-    known to be rao-denominated are shown in TAO — the two places where a
-    wrong-but-plausible value would otherwise sail through to a revert.
+    known to be rao-denominated are shown in TAO, and gamma-denominated ones in
+    gamma — the places where a wrong-but-plausible value would otherwise sail
+    through to a revert.
     """
+    gamma_params = _GAMMA_PARAMS.get(fn_abi["name"], frozenset())
     described: dict[str, str] = {}
     for param, raw in zip(fn_abi["inputs"], args):
         name, abi_type = param["name"], _canonical_type(param)
@@ -256,11 +328,22 @@ def describe_arguments(fn_abi: dict, args: "list[Any]") -> dict[str, str]:
                 continue
             except Exception:
                 pass
+        if abi_type.startswith("uint") and name in gamma_params:
+            described[name] = f"{int(value):,} (= {_nine_decimals(value)} gamma)"
+            continue
         if abi_type.startswith("uint") and name in _RAO_PARAM_NAMES:
             described[name] = f"{int(value):,} rao (= {int(value) / 10**9:,.9f} TAO/alpha)"
             continue
         described[name] = str(raw)
     return described
+
+
+def _nine_decimals(units: int) -> str:
+    """Exact display of an amount in 10^9 units per whole token."""
+    n = int(units)
+    sign = "-" if n < 0 else ""
+    whole, frac = divmod(abs(n), 10**9)
+    return f"{sign}{whole:,}.{frac:09d}"
 
 
 # Standard Ethereum precompiles also live on the Bittensor EVM (no ABI needed
@@ -297,10 +380,37 @@ def coerce_argument(abi_type: str, raw: Any) -> Any:
     nobody should have to run the conversion by hand.
     """
     text = str(raw).strip()
+    if abi_type.endswith("[]"):
+        inner = abi_type[:-2]
+        parts = (
+            raw
+            if isinstance(raw, list)
+            else json.loads(text)
+            if text.startswith("[")
+            else text.split(",")
+        )
+        return [coerce_argument(inner, part) for part in parts]
     if abi_type.startswith(("uint", "int")):
-        return int(text, 16 if text.startswith("0x") else 10)
+        val = int(text, 16 if text.startswith(("0x", "0X", "-0x", "-0X")) else 10)
+        if abi_type.startswith("uint"):
+            bits = int(abi_type[4:] or "256")
+            if val < 0 or val >= (1 << bits):
+                raise ValueError(
+                    f"{abi_type} expects an integer in [0, {(1 << bits) - 1}], got {raw!r}"
+                )
+        else:
+            bits = int(abi_type[3:] or "256")
+            lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+            if val < lo or val > hi:
+                raise ValueError(f"{abi_type} expects an integer in [{lo}, {hi}], got {raw!r}")
+        return val
     if abi_type == "bool":
-        return text.lower() in ("1", "true", "yes", "y")
+        low = text.lower()
+        if low in ("1", "true", "yes", "y"):
+            return True
+        if low in ("0", "false", "no", "n"):
+            return False
+        raise ValueError(f"bool expects a boolean (true/false), got {raw!r}")
     if abi_type == "address":
         return text
     if abi_type.startswith("bytes"):
@@ -308,10 +418,6 @@ def coerce_argument(abi_type: str, raw: Any) -> Any:
             # ss58 -> 32-byte public key, the shape hotkey/coldkey params take
             return bytes.fromhex(ss58_to_pubkey(text)[2:])
         return bytes.fromhex(text.removeprefix("0x"))
-    if abi_type.endswith("[]"):
-        inner = abi_type[:-2]
-        parts = json.loads(text) if text.startswith("[") else text.split(",")
-        return [coerce_argument(inner, part) for part in parts]
     return text
 
 

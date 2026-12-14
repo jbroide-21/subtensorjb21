@@ -137,27 +137,33 @@ gap.
 
 Stake-trading commands submit [MEV-shielded](/docs/tx) by default — the
 signed transaction is encrypted so the mempool can't front-run it — and that
-stays true with the vault signer. The catch is speed: the shield requires the
-transaction to be signed with an 8-block era, so **you have about 96 seconds**
-from the first QR appearing to complete the flow, and a shielded submission
+stays true with the vault signer. The catch is speed: a shielded submission
 means **two scans back to back** (the shielded transaction, then the
-encrypted carrier extrinsic that delivers it).
+encrypted carrier extrinsic that delivers it), and **each must be scanned
+within about 20 seconds of its QR**. The second QR can take up to one block
+(about 12 seconds) to appear; keep the scanner open until it does.
 
 The CLI sets you up to make the window: it opens the signing page and waits
 for your webcam *before* starting the clock, tells you to have Vault's
-scanner ready, labels each QR ("scan 1 of 2", "scan 2 of 2"), and shows a
-live countdown on the page. If the window closes before both scans finish,
-nothing is lost — the signature expires harmlessly and the CLI reports it;
-re-run the command and scan faster. With the phone unlocked and in hand, two
-scans in 90 seconds is comfortable; fumbling for the phone after confirming
-is what misses it.
+scanner ready, and labels each QR ("scan 1 of 2", "scan 2 of 2"). If the
+CLI reports that nothing was broadcast, no fee was charged. Retry with the
+phone unlocked and scan both requests promptly.
 
-To skip the shield (and the time pressure) on a stake command, pass
-`--no-mev-shield` — the transaction then submits like any other, visible in
-the mempool.
+When the operation allows it, pass `--no-mev-shield` to submit in the clear
+with one scan. The transaction is then visible in the mempool.
 
 ## Limitations
 
+- **Standard signing keys only.** The adapter accepts standard Sr25519 and
+  Ed25519 signatures. Hashed rotation is not supported by
+  this Vault integration; use the local wallet backend for those members.
+  A standard Vault account can co-sign a [mixed multisig](/docs/guides/multisig)
+  with hashed/MS members. A wallet reference preserves its recorded scheme;
+  a bare address or address-book contact defaults to Sr25519. For an Ed25519
+  signer in Python, specify `VaultSigner(address, crypto_type=0)`.
+- **Metadata hash support.** The connected runtime must be built with
+  `metadata-hash` support for proof-carrying signing. A locally built runtime
+  without it rejects these signatures even when software wallet signing works.
 - **Extrinsics only.** Raw message signing (`btcli wallet sign`) is refused —
   Vault only signs what it can decode and display.
 - **One camera hop each way.** The webcam needs to see the phone's screen;

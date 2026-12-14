@@ -1,5 +1,6 @@
 #![allow(clippy::expect_used)]
 use crate as pallet_commitments;
+use codec::Encode;
 use frame_support::{
     derive_impl,
     pallet_prelude::{Get, TypeInfo},
@@ -12,7 +13,7 @@ use sp_runtime::{
     testing::Header,
     traits::{BlakeTwo256, ConstU16, IdentityLookup},
 };
-use subtensor_runtime_common::{ConstTao, TaoBalance};
+use subtensor_runtime_common::{ConstTao, MechId, TaoBalance, Token};
 
 pub type Block = sp_runtime::generic::Block<Header, UncheckedExtrinsic>;
 pub type UncheckedExtrinsic =
@@ -90,8 +91,117 @@ impl TypeInfo for TestMaxFields {
 
 pub struct TestCanCommit;
 impl pallet_commitments::CanCommit<u64> for TestCanCommit {
-    fn can_commit(_netuid: NetUid, _who: &u64) -> bool {
-        true
+    type Error = ();
+
+    fn validate(_netuid: NetUid, _who: &u64) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn validation_weight() -> Weight {
+        Weight::zero()
+    }
+}
+
+pub struct TestCommitDeposit;
+thread_local! {
+    static COMMIT_INITIAL_DEPOSIT: std::cell::Cell<TaoBalance> = const { std::cell::Cell::new(TaoBalance::ZERO) };
+    static COMMIT_FIELD_DEPOSIT: std::cell::Cell<TaoBalance> = const { std::cell::Cell::new(TaoBalance::ZERO) };
+}
+impl TestCommitDeposit {
+    pub fn set(initial: u64, field: u64) {
+        COMMIT_INITIAL_DEPOSIT.with(|value| value.set(initial.into()));
+        COMMIT_FIELD_DEPOSIT.with(|value| value.set(field.into()));
+    }
+}
+impl Get<TaoBalance> for TestCommitDeposit {
+    fn get() -> TaoBalance {
+        COMMIT_INITIAL_DEPOSIT.with(|value| value.get())
+    }
+}
+pub struct TestCommitFieldDeposit;
+impl Get<TaoBalance> for TestCommitFieldDeposit {
+    fn get() -> TaoBalance {
+        COMMIT_FIELD_DEPOSIT.with(|value| value.get())
+    }
+}
+
+pub struct TestCommitBurn;
+thread_local! {
+    static ACCEPT_ANY_COMMIT_OWNER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static COMMIT_OWNER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+impl TestCommitBurn {
+    pub fn set_accepts_any_owner(value: bool) {
+        ACCEPT_ANY_COMMIT_OWNER.with(|enabled| enabled.set(value));
+    }
+    pub fn set_coldkey_for_hotkey(_hotkey: u64, coldkey: u64) {
+        COMMIT_OWNER.with(|owner| owner.set(Some(coldkey)));
+    }
+}
+impl pallet_commitments::CommitBurnInterface<u64> for TestCommitBurn {
+    type Error = sp_runtime::DispatchError;
+
+    fn ensure_mechanism(_: NetUid, _: MechId) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn ensure_coldkey_hotkey(_: NetUid, coldkey: &u64, hotkey: &u64) -> Result<(), Self::Error> {
+        (COMMIT_OWNER
+            .with(|owner| owner.get())
+            .is_none_or(|owner| owner == *coldkey)
+            && (*coldkey == *hotkey || ACCEPT_ANY_COMMIT_OWNER.with(|enabled| enabled.get())))
+        .then_some(())
+        .ok_or(sp_runtime::DispatchError::Other("not owner"))
+    }
+    fn burn_enabled(_: NetUid, _: MechId, _: u8) -> bool {
+        false
+    }
+    fn current_price(
+        _: NetUid,
+        _: MechId,
+        _: u8,
+    ) -> Option<pallet_commitments::CommitBurnParameters> {
+        None
+    }
+    fn pay(
+        _: NetUid,
+        _: &u64,
+        _: &u64,
+        _: TaoBalance,
+    ) -> Result<subtensor_runtime_common::AlphaBalance, Self::Error> {
+        Ok(subtensor_runtime_common::AlphaBalance::ZERO)
+    }
+    fn bump(_: NetUid, _: MechId, _: u8) {}
+    fn payment_weight() -> Weight {
+        Weight::zero()
+    }
+}
+
+pub struct TestOnMetadataCommitment;
+thread_local! {
+    static ON_METADATA_COMMITMENT_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static RESET_BONDS_WEIGHT: std::cell::Cell<Weight> = const { std::cell::Cell::new(Weight::zero()) };
+}
+impl TestOnMetadataCommitment {
+    pub const ACTUAL_WEIGHT: Weight = Weight::from_parts(1_000, 64);
+
+    pub fn reset() {
+        ON_METADATA_COMMITMENT_CALLS.with(|calls| calls.set(0));
+        RESET_BONDS_WEIGHT.with(|weight| weight.set(Weight::zero()));
+    }
+    pub fn call_count() -> u32 {
+        ON_METADATA_COMMITMENT_CALLS.with(|calls| calls.get())
+    }
+    pub fn set_weight(weight: Weight) {
+        RESET_BONDS_WEIGHT.with(|w| w.set(weight));
+    }
+}
+impl pallet_commitments::OnMetadataCommitment<u64> for TestOnMetadataCommitment {
+    fn on_metadata_commitment(_: NetUid, _: &u64) -> Weight {
+        ON_METADATA_COMMITMENT_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
+        Self::ACTUAL_WEIGHT
+    }
+    fn reset_bonds_weight() -> Weight {
+        RESET_BONDS_WEIGHT.with(|weight| weight.get())
     }
 }
 
@@ -115,10 +225,11 @@ impl pallet_commitments::Config for Test {
     type WeightInfo = TestWeightInfo;
     type MaxFields = TestMaxFields;
     type CanCommit = TestCanCommit;
-    type FieldDeposit = ConstTao<0>;
-    type InitialDeposit = ConstTao<0>;
+    type FieldDeposit = TestCommitFieldDeposit;
+    type InitialDeposit = TestCommitDeposit;
     type TempoInterface = MockTempoInterface;
-    type OnMetadataCommitment = ();
+    type OnMetadataCommitment = TestOnMetadataCommitment;
+    type CommitBurn = TestCommitBurn;
 }
 
 pub struct MockTempoInterface;
@@ -194,6 +305,8 @@ where
 }
 
 pub fn new_test_ext() -> sp_io::TestExternalities {
+    TestOnMetadataCommitment::reset();
+    TestCommitDeposit::set(0, 0);
     let t = frame_system::GenesisConfig::<Test>::default()
         .build_storage()
         .expect("Expected to not panic");
@@ -277,4 +390,16 @@ pub fn produce_ciphertext(
         .expect("serialize TLECiphertext");
 
     ct_bytes.try_into().expect("Ciphertext is within max size")
+}
+
+/// Wrap raw TLE bytes in the SCALE `UserData { encrypted_data, reveal_round }`
+/// envelope produced by `bt.timelock.encrypt` / `encrypt_at_round`.
+pub fn wrap_userdata_envelope(
+    encrypted: BoundedVec<u8, ConstU32<MAX_TIMELOCK_COMMITMENT_SIZE_BYTES>>,
+    reveal_round: u64,
+) -> BoundedVec<u8, ConstU32<MAX_TIMELOCK_COMMITMENT_SIZE_BYTES>> {
+    (encrypted.into_inner(), reveal_round)
+        .encode()
+        .try_into()
+        .expect("UserData envelope fits max timelock size")
 }

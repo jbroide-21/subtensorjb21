@@ -10,13 +10,13 @@ use std::collections::HashMap;
 use codec::Encode;
 use frame_support::{
     BoundedVec, PalletId, construct_runtime, derive_impl, parameter_types,
-    traits::{ConstU32, ConstU64, Everything},
+    traits::{ConstU16, ConstU32, ConstU64, Everything},
 };
 use frame_system as system;
 use sp_core::{H256, Pair};
 use sp_keyring::Sr25519Keyring as AccountKeyring;
 use sp_runtime::{
-    AccountId32, BuildStorage, MultiSignature,
+    AccountId32, BuildStorage,
     traits::{AccountIdConversion, BlakeTwo256, IdentityLookup},
 };
 use substrate_fixed::types::U64F64;
@@ -49,8 +49,14 @@ impl system::Config for Test {
     type RuntimeEvent = RuntimeEvent;
     type PalletInfo = PalletInfo;
     type MaxConsumers = ConstU32<16>;
+    type OnKilledAccount = LimitOrders;
     type Nonce = u64;
     type Block = Block;
+    /// Pinned to Bittensor's real prefix (42) because `render_account` renders
+    /// accounts into the readable signing message under this value. Leaving it at
+    /// `TestDefaultConfig`'s default (`()` → 0) would make the readable-form tests
+    /// exercise a prefix the chain never uses.
+    type SS58Prefix = ConstU16<42>;
 }
 
 // ── MockSwap ─────────────────────────────────────────────────────────────────
@@ -123,12 +129,43 @@ thread_local! {
     /// Key: (hotkey, coldkey, netuid) — mirrors `StakingOperationRateLimiter` in subtensor.
     pub static RATE_LIMITS: RefCell<std::collections::HashSet<(AccountId, AccountId, NetUid)>> =
         RefCell::new(std::collections::HashSet::new());
+    /// Optional existential deposit enforced by `transfer_tao_keep_alive` and
+    /// `keep_alive_tao_balance` in tests that exercise keep-alive behavior.
+    pub static MOCK_EXISTENTIAL_DEPOSIT: RefCell<u64> = const { RefCell::new(0) };
     /// Registered (coldkey, hotkey) ownership pairs — mirrors `Owner` storage in subtensor.
     pub static HOTKEY_REGISTRATIONS: RefCell<std::collections::HashSet<(AccountId, AccountId)>> =
         RefCell::new(std::collections::HashSet::new());
 }
 
 pub struct MockSwap;
+
+parameter_types! {
+    pub static FrozenOrderSigner: Option<AccountId> = None;
+    pub static ProtectedOrderSigner: Option<AccountId> = None;
+    pub static ReapOnDebit: Option<AccountId> = None;
+}
+
+pub struct OwnerAuthPolicy;
+impl crate::OwnerAuthPolicy<AccountId> for OwnerAuthPolicy {
+    fn allows(owner: &AccountId) -> bool {
+        ProtectedOrderSigner::get().as_ref() != Some(owner)
+    }
+}
+
+pub struct OrderSignerFilter;
+impl frame_support::traits::Contains<AccountId> for OrderSignerFilter {
+    fn contains(signer: &AccountId) -> bool {
+        FrozenOrderSigner::get().as_ref() != Some(signer)
+            && ProtectedOrderSigner::get().as_ref() != Some(signer)
+    }
+}
+
+pub struct AuthenticatedOrderSignerFilter;
+impl frame_support::traits::Contains<AccountId> for AuthenticatedOrderSignerFilter {
+    fn contains(signer: &AccountId) -> bool {
+        FrozenOrderSigner::get().as_ref() != Some(signer)
+    }
+}
 
 impl MockSwap {
     pub fn set_price(price: f64) {
@@ -149,6 +186,9 @@ impl MockSwap {
     pub fn set_simulate_partial_fill(val: bool) {
         MOCK_SIMULATE_PARTIAL_FILL.with(|v| *v.borrow_mut() = val);
     }
+    pub fn set_existential_deposit(ed: u64) {
+        MOCK_EXISTENTIAL_DEPOSIT.with(|v| *v.borrow_mut() = ed);
+    }
     pub fn clear_log() {
         SWAP_LOG.with(|l| l.borrow_mut().clear());
         ALPHA_BALANCES.with(|b| b.borrow_mut().clear());
@@ -157,6 +197,7 @@ impl MockSwap {
         HOTKEY_REGISTRATIONS.with(|r| r.borrow_mut().clear());
         MOCK_ENFORCE_PRICE_LIMIT.with(|v| *v.borrow_mut() = false);
         MOCK_SIMULATE_PARTIAL_FILL.with(|v| *v.borrow_mut() = false);
+        MOCK_EXISTENTIAL_DEPOSIT.with(|v| *v.borrow_mut() = 0);
     }
     pub fn is_rate_limited(hotkey: &AccountId, coldkey: &AccountId, netuid: NetUid) -> bool {
         RATE_LIMITS.with(|r| {
@@ -266,7 +307,7 @@ impl OrderSwapInterface<AccountId> for MockSwap {
         netuid: NetUid,
         tao_amount: TaoBalance,
         limit_price: TaoBalance,
-        _apply_limits: bool,
+        validate: bool,
     ) -> Result<AlphaBalance, frame_support::pallet_prelude::DispatchError> {
         if MOCK_SWAP_FAIL.with(|v| *v.borrow()) {
             return Err(frame_support::pallet_prelude::DispatchError::Other(
@@ -279,6 +320,12 @@ impl OrderSwapInterface<AccountId> for MockSwap {
             ));
         }
         let tao = tao_amount.to_u64();
+        let ed = MOCK_EXISTENTIAL_DEPOSIT.with(|v| *v.borrow());
+        if validate && ed > 0 && tao > Self::tao_balance(coldkey).saturating_sub(ed) {
+            return Err(frame_support::pallet_prelude::DispatchError::Other(
+                "NotEnoughBalanceToStake",
+            ));
+        }
         // Record the call (including rejected ones) so tests can verify the limit was passed.
         SWAP_LOG.with(|l| {
             l.borrow_mut().push(SwapCall::BuyAlpha {
@@ -315,6 +362,9 @@ impl OrderSwapInterface<AccountId> for MockSwap {
                 .or_insert(0);
             *bal = bal.saturating_add(alpha_out);
         });
+        if ReapOnDebit::get().as_ref() == Some(coldkey) {
+            System::dec_providers(coldkey)?;
+        }
         Ok(AlphaBalance::from(alpha_out))
     }
 
@@ -404,7 +454,55 @@ impl OrderSwapInterface<AccountId> for MockSwap {
                 amount: amt,
             })
         });
+        if ReapOnDebit::get().as_ref() == Some(from) {
+            System::dec_providers(from)?;
+        }
         Ok(())
+    }
+
+    fn transfer_tao_keep_alive(
+        from: &AccountId,
+        to: &AccountId,
+        amount: TaoBalance,
+    ) -> frame_support::pallet_prelude::DispatchResult {
+        if FAIL_FEE_TRANSFER.with(|f| *f.borrow()) {
+            return Err(frame_support::pallet_prelude::DispatchError::CannotLookup);
+        }
+        let ed = MOCK_EXISTENTIAL_DEPOSIT.with(|v| *v.borrow());
+        let amt = amount.to_u64();
+        if ed > 0 {
+            let max_transferrable = Self::tao_balance(from).saturating_sub(ed);
+            if amt > max_transferrable {
+                return Err(frame_support::pallet_prelude::DispatchError::Other(
+                    "InsufficientTaoBalance",
+                ));
+            }
+            TAO_BALANCES.with(|b| {
+                let mut map = b.borrow_mut();
+                let from_bal = map.entry(from.clone()).or_insert(0);
+                *from_bal = from_bal.saturating_sub(amt);
+                let to_bal = map.entry(to.clone()).or_insert(0);
+                *to_bal = to_bal.saturating_add(amt);
+            });
+            SWAP_LOG.with(|l| {
+                l.borrow_mut().push(SwapCall::TransferTao {
+                    from: from.clone(),
+                    to: to.clone(),
+                    amount: amt,
+                })
+            });
+            return Ok(());
+        }
+        Self::transfer_tao(from, to, amount)
+    }
+
+    fn expendable_tao_balance(who: &AccountId) -> TaoBalance {
+        TaoBalance::from(Self::tao_balance(who))
+    }
+
+    fn keep_alive_tao_balance(who: &AccountId) -> TaoBalance {
+        let ed = MOCK_EXISTENTIAL_DEPOSIT.with(|v| *v.borrow());
+        TaoBalance::from(Self::tao_balance(who).saturating_sub(ed))
     }
 
     #[cfg(feature = "runtime-benchmarks")]
@@ -531,12 +629,16 @@ pub fn fee_recipient() -> AccountId {
 
 impl pallet_limit_orders::Config for Test {
     type SwapInterface = MockSwap;
+    type OrderSignerFilter = OrderSignerFilter;
+    type AuthenticatedOrderSignerFilter = AuthenticatedOrderSignerFilter;
+    type OwnerAuthPolicy = OwnerAuthPolicy;
     type TimeProvider = MockTime;
     type MaxOrdersPerBatch = ConstU32<64>;
     type PalletId = LimitOrdersPalletId;
     type PalletHotkey = PalletHotkeyAccount;
     type WeightInfo = ();
     type ChainId = ConstU64<945>;
+    type LinkedOutputTtl = ConstU64<86_400_000>;
 }
 
 // ── Shared test helpers ───────────────────────────────────────────────────────
@@ -558,6 +660,16 @@ pub fn netuid() -> NetUid {
 }
 
 pub const FAR_FUTURE: u64 = u64::MAX;
+
+/// Build the raw payload that the order's `signer` must sign.
+///
+/// Mirrors the production logic in `is_order_valid`: the signed message is the
+/// `<Bytes>…</Bytes>` `signRaw` envelope wrapped around the 32-byte order hash
+/// (`blake2_256(SCALE_ENCODE(VersionedOrder))`, i.e. the `OrderId`).
+pub fn order_signing_payload(order: &crate::VersionedOrder<AccountId>) -> Vec<u8> {
+    let id = sp_io::hashing::blake2_256(&order.encode());
+    [b"<Bytes>".as_slice(), &id, b"</Bytes>".as_slice()].concat()
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn make_signed_order(
@@ -588,10 +700,10 @@ pub fn make_signed_order(
         chain_id: 945,
         partial_fills_enabled: false,
     });
-    let sig = keyring.pair().sign(&order.encode());
+    let sig = keyring.pair().sign(&order_signing_payload(&order));
     crate::SignedOrder {
         order,
-        signature: MultiSignature::Sr25519(sig),
+        signature: crate::OrderSignature::Sr25519(sig),
         partial_fill: None,
     }
 }
@@ -626,10 +738,10 @@ pub fn make_partial_fill_order(
         chain_id: 945,
         partial_fills_enabled: true,
     });
-    let sig = keyring.pair().sign(&order.encode());
+    let sig = keyring.pair().sign(&order_signing_payload(&order));
     crate::SignedOrder {
         order,
-        signature: MultiSignature::Sr25519(sig),
+        signature: crate::OrderSignature::Sr25519(sig),
         partial_fill: Some(partial_fill),
     }
 }
@@ -644,6 +756,41 @@ pub fn order_id(order: &crate::VersionedOrder<AccountId>) -> H256 {
     crate::pallet::Pallet::<Test>::derive_order_id(order)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn make_signed_v2_order(
+    keyring: AccountKeyring,
+    hotkey: AccountId,
+    netuid: NetUid,
+    order_type: crate::OrderType,
+    amount: crate::OrderAmount,
+    limit_price: u64,
+    has_linked_order: bool,
+) -> crate::SignedOrder<AccountId> {
+    let signer = keyring.to_account_id();
+    let order = crate::VersionedOrder::V2(crate::OrderV2 {
+        signer,
+        hotkey,
+        netuid,
+        order_type,
+        amount,
+        limit_price,
+        expiry: FAR_FUTURE,
+        fee_rate: sp_runtime::Perbill::zero(),
+        fee_recipient: fee_recipient(),
+        relayer: None,
+        max_slippage: None,
+        chain_id: 945,
+        partial_fills_enabled: false,
+        has_linked_order,
+    });
+    let sig = keyring.pair().sign(&order_signing_payload(&order));
+    crate::SignedOrder {
+        order,
+        signature: crate::OrderSignature::Sr25519(sig),
+        partial_fill: None,
+    }
+}
+
 // ── Test externalities ────────────────────────────────────────────────────────
 
 pub fn new_test_ext() -> sp_io::TestExternalities {
@@ -656,6 +803,13 @@ pub fn new_test_ext() -> sp_io::TestExternalities {
     ext.register_extension(sp_keystore::KeystoreExt::new(keystore));
     ext.execute_with(|| {
         System::set_block_number(1);
+        for owner in [alice(), bob(), charlie(), dave(), fee_recipient()] {
+            System::inc_providers(&owner);
+        }
+        FrozenOrderSigner::set(None);
+        ProtectedOrderSigner::set(None);
+        ReapOnDebit::set(None);
+        MockTime::set(1_000_000);
         MockSwap::clear_log();
         // Simulate genesis_build: register the pallet hotkey and enable the pallet.
         let pallet_acct: AccountId = LimitOrdersPalletId::get().into_account_truncating();

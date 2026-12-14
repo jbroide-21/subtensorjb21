@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import typer
 
+from ....settings import guide_docs_url
 from ...tx import intent_command
 
 # keys and stake register their commands on key_app/stake_app at import time.
@@ -24,7 +25,9 @@ from . import (  # noqa: F401
     association,
     contracts_cmd,
     keys,
+    migration,
     money,
+    pq,
     precompiles_cmd,
     setup,
     stake,
@@ -33,7 +36,8 @@ from ._shared import PANEL_CHAIN, PANEL_KEYS, PANEL_MONEY, key_app, stake_app
 
 app = typer.Typer(
     no_args_is_help=True,
-    help="Bittensor EVM: keys, funding, transfers, association, and precompiles.",
+    help="Bittensor EVM: keys, funding, transfers, association, and precompiles."
+    f"\n\nGuide: {guide_docs_url('evm')}",
 )
 
 app.add_typer(key_app, name="key", rich_help_panel=PANEL_KEYS)
@@ -42,9 +46,11 @@ app.add_typer(stake_app, name="stake", rich_help_panel=PANEL_CHAIN)
 address.register(app)
 money.register(app)
 association.register(app)
+migration.register(app)
 precompiles_cmd.register(app)
 contracts_cmd.register(app)
 setup.register(app)
+pq.register(app)
 
 app.command("claim-deposit", rich_help_panel=PANEL_MONEY)(intent_command("evm_withdraw"))
 

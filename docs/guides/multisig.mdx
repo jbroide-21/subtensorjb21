@@ -83,6 +83,49 @@ btcli addresses add carol 5DAAnrj7VHTznn2AWBemMuyBwZWs6FNFjdyVXUeYum3PTXFy
 btcli addresses list
 ```
 
+## Mixing signing schemes
+
+When a member is an H160, `btcli multisig add` reads its native owner at a finalized block and saves the resulting SS58 address. For offline derivation, use that SS58 address. Existing presets that contain raw H160 members need their owner addresses pinned before use.
+
+Members can use Sr25519 or Ed25519 independently, with either
+standard accounts or hashed rotating accounts. For example:
+
+```bash
+btcli wallet create -w rotating --crypto-type ed --type hashed
+btcli wallet create -w classical --crypto-type sr
+btcli wallet create -w third --crypto-type ed
+btcli multisig add mixed --threshold 2 --signatories rotating,classical,third
+```
+
+Fund each member for approval fees and deposits, then fund the multisig address
+for its payments. For hashed members, use the complete receiving address so
+ordinary transfers can register the account when needed. Creating a multisig
+does not register its members. The CLI accepts wallet names and receiving
+addresses; `client.multisig()` accepts receiving addresses or ordinary SS58.
+Rotating a member's signing key does not change its account or multisig address.
+Registration itself is direct-only: before a multisig pays a new hashed
+recipient, register that recipient through a direct sponsor wallet. The CLI
+reports this requirement before opening an approval operation.
+
+After funding, any two members can approve the same payment:
+
+```bash
+btcli wallet transfer -w mixed --dest receiver --amount 1 --signatory rotating
+btcli wallet transfer -w mixed --dest receiver --amount 1 --signatory classical
+```
+
+A multisig address does not inherit its members' registered account protection.
+It cannot act as a proxy or hotkey owner where the runtime requires a registered
+hashed authority. The approval threshold still determines which members can
+jointly authorize an operation.
+
+A standard [Polkadot Vault](/docs/guides/vault) account can be another member:
+save its address as a contact, include that contact in the signer set, and pass
+`--signatory contact-name=vault` for its approval. Use
+`--signatory rotating=wallet` for the local hashed member. Vault cannot sign
+as a hashed account; that member must use the local wallet backend.
+The CLI rejects those unsupported Vault selections before opening the QR flow.
+
 ## Step 2 — save the signer set and derive the address
 
 `btcli multisig add` stores a named signer set in your local multisig book and
@@ -138,12 +181,40 @@ btcli wallet regen-coldkeypub -w team-treasury --ss58 5Fmulti...sigAddress
 btcli wallet balance team-treasury
 ```
 
-## Step 4 — spend: open the operation
+## Step 4 — spend: treat the multisig like a wallet
 
-Alice proposes paying 10 TAO out of the treasury. The inner call is an intent
-spec — `{"op": <intent name>, ...args}`, same shape as a batch child — with
-fully explicit arguments. As always, `--dry-run` previews fee and effects
-without submitting:
+Once the signer set is saved (`btcli multisig add`), pass the **multisig name**
+as `-w`. Any coldkey-signed command — transfer, stake, raw `call`, … — detects
+the book entry, picks a local member coldkey to sign, and opens or completes the
+approval round. Co-signers re-run the **same** command; the CLI fills the
+pending timepoint automatically:
+
+```bash
+# Alice (has the alice coldkey locally)
+btcli wallet transfer --dest 5DevPayee... --amount-tao 10 -w team-treasury
+
+# Bob (has the bob coldkey locally) — identical command
+btcli wallet transfer --dest 5DevPayee... --amount-tao 10 -w team-treasury
+```
+
+Works the same for intents and the raw-call escape hatch:
+
+```bash
+btcli tx add-stake --netuid 1 --amount-tao 5 -w team-treasury
+btcli call Balances.transfer_keep_alive \
+  --args '{"dest":"5DevPayee...","value":10000000000}' \
+  -w team-treasury
+```
+
+If several member coldkeys are present locally, the CLI prompts which one
+signs (or pass `-w alice --multisig team-treasury` to pin one). Each member
+still needs a little free TAO for fees and the opener's deposit.
+
+### Manual approval round (optional)
+
+You can still drive the round explicitly with intent specs — useful when you
+want to paste exact co-signer commands. `--other-signatories` lists every
+member *except* the signer:
 
 ```bash
 btcli tx multisig-execute \
@@ -159,16 +230,10 @@ btcli tx multisig-execute \
   -w alice
 ```
 
-`--other-signatories` lists every member *except* the signer; the CLI adds
-Alice's coldkey and sorts the set. Since no timepoint was passed, this opens
-the operation: Alice's deposit is reserved, and nothing executes yet.
-
 After submission the CLI prints the operation's `call_hash`, `call_data`, the
 opening `timepoint`, and **ready-to-run commands for each remaining
-co-signer** — copy-paste them to Bob and Carol over your team channel. The
-opening extrinsic embeds the full call, so co-signers can also recover
-everything from chain state alone (next step); no out-of-band call data is
-required.
+co-signer**. The opening extrinsic embeds the full call, so co-signers can also
+recover everything from chain state alone (next step).
 
 ## Step 5 — view pending operations
 
@@ -199,9 +264,13 @@ compromised — don't co-sign, and rotate that member out.
 
 ## Step 6 — approve and execute
 
-Bob was handed a ready-to-run command by `pending` (or by Alice). Because his
-approval is the one that reaches the threshold, it must be
-`multisig-execute` with the full call — the chain needs the call to run it.
+Prefer the short form from step 4: Bob runs the same `btcli wallet transfer
+-w team-treasury ...` (or whatever command Alice opened). The CLI finds the
+pending operation by call hash and supplies the timepoint.
+
+For the explicit path, Bob was handed a ready-to-run command by `pending` (or
+by Alice). Because his approval is the one that reaches the threshold, it must
+be `multisig-execute` with the full call — the chain needs the call to run it.
 The timepoint identifies the pending operation:
 
 ```bash
@@ -254,6 +323,31 @@ btcli tx multisig-cancel \
   -w alice
 ```
 
+### Transition for burned registration
+
+Saved multisigs must use the same explicit `--max-burn` for every
+`btcli subnets register` approval, together with the same subnet and hotkey.
+The generated command uses `btcli tx burned-register --max-burn-tao`. The
+amount is the total registration ceiling, including any collateral.
+
+Cancel and recreate pending proposals that contain an uncapped
+`SubtensorModule.burned_register` or legacy `SubtensorModule.register`.
+A capped proposal can continue if every co-signer uses its exact original
+`limit_price` and the same remaining call arguments. The upgraded intent
+builds `register_limit`, so rebuilding a legacy intent changes its hash.
+Inspect the opening operation in `btcli multisig pending` and have its depositor
+cancel by the original call hash, threshold and timepoint. For example:
+
+```bash
+btcli call Multisig.cancel_as_multi -w alice \
+  --args '{"threshold":2,"other_signatories":["5CoSigner..."],"timepoint":{"height":5951841,"index":6},"call_hash":"0xORIGINAL_HASH"}'
+```
+
+Use `Multisig.cancel_as_multi_safe` for a safe-mode multisig. This also applies
+to an uncapped registration inside a batch or proxy wrapper. Use the opening
+hash of the whole call. Once cancelled, submit a new proposal with an explicit
+ceiling and have each signatory approve that same call.
+
 If the *opener's* key is the compromised one, the honest members can't cancel
 — but they don't need to: an operation below threshold never executes, and
 the attacker's deposit stays locked until they cancel it themselves. Just
@@ -268,8 +362,7 @@ especially — funding the multisig is **not** a migration. A
 stake, conviction locks, hotkey registrations, and subnet ownership are
 separate on-chain state that stays with the old coldkey.
 ([`transfer-stake`](/docs/tx/transfer-stake) moves a stake position, but
-still not ownership.) The tool that moves *everything* is the announced
-**coldkey swap**:
+still not ownership.) The tool that moves *everything* is the **coldkey swap**:
 
 ```bash
 # 1. Verify the destination first: every member derives the same address,
@@ -277,20 +370,18 @@ still not ownership.) The tool that moves *everything* is the announced
 #    hotkeys, or locks.
 btcli multisig show team-treasury
 
-# 2. Announce, committing to the multisig address. Costs 0.1 TAO and locks
-#    the old coldkey for the chain's delay (36,000 blocks, ~5 days) — only
-#    swap-related calls go through while it's pending.
-btcli tx announce-coldkey-swap --new-coldkey 5Fmulti...sigAddress -w old-owner
-
-# 3. After the delay, execute. Balance, stake, locks, hotkeys, registrations,
-#    and subnet ownership all move to the multisig. Irreversible.
-btcli tx swap-coldkey-announced --new-coldkey 5Fmulti...sigAddress -w old-owner
+# 2. Swap to the multisig address. Costs 0.1 TAO; balance, stake, locks,
+#    hotkeys, registrations, and subnet ownership all move to the multisig at
+#    once. Irreversible.
+btcli tx swap-coldkey --new-coldkey 5Fmulti...sigAddress -w old-owner
 ```
 
-The delay exists so the real owner can catch a thief's announcement
-([`dispute-coldkey-swap`](/docs/tx/dispute-coldkey-swap) freezes the key);
-check a pending one with the
-[`coldkey-swap-announcement`](/docs/query/coldkey-swap-announcement) read.
+New announcements are closed. A swap announced earlier is finished with
+[`swap-coldkey-announced`](/docs/tx/swap-coldkey-announced) after its delay;
+check it with the
+[`coldkey-swap-announcement`](/docs/query/coldkey-swap-announcement) read, and
+use [`dispute-coldkey-swap`](/docs/tx/dispute-coldkey-swap) to freeze one you
+did not make.
 After the swap, every owner action goes through the multisig approval round —
 for routine operations like hyperparameter changes, grant a scoped proxy from
 the multisig instead (next section).
@@ -386,6 +477,40 @@ the other three, and the executing approval surfaces `multisig_call_hash` and
 pending = await client.read("multisig", account_ss58=ms.address, call_hash="0x...")
 # → timepoint (when), approvals so far, depositor, reserved deposit
 ```
+
+### Associate a migrated Ethereum address with a validator hotkey
+
+Use the mapped native account of the migrated H160 and the registered validator hotkey as the two members. Both sign the same subnet, hotkey and H160 through their own wallets. The first signer needs free TAO for the multisig deposit and fee. The second signer pays the execution fee. Use the Python SDK against a runtime exposing `SubtensorModule.associate_pq_evm_key`.
+
+```python
+from bittensor import calls
+from bittensor.signing import public_view
+
+# client is a connected asynchronous client. mapped_wallet holds the H160
+# migration key. validator_wallet has the hotkey registered at (netuid, uid).
+mapped = public_view(mapped_wallet, "coldkey").ss58_address
+hotkey = public_view(validator_wallet, "hotkey").ss58_address
+call = calls.SubtensorModule.associate_pq_evm_key(
+    netuid=netuid, hotkey=hotkey, evm_key=h160,
+)
+
+if mapped == hotkey:
+    result = await client.submit_call(call, mapped_wallet, wait_for_finalization=True)
+    result.raise_for_failure()
+else:
+    quorum = await client.multisig([mapped, hotkey], 2, account_mode="safe")
+    opened = await quorum.approve(call, mapped_wallet, wait_for_finalization=True)
+    opened.raise_for_failure()
+    executed = await quorum.approve(
+        call, validator_wallet, signer="hotkey", wait_for_finalization=True,
+    )
+    executed.raise_for_failure()
+
+association = await client.read("associated_evm_key", netuid=netuid, uid=uid)
+assert association and association["evm_address"].lower() == h160.lower()
+```
+
+The two approvals can come from different devices. Each operator composes the identical inner call and derives the same safe multisig from the two public addresses. The subnet association rate limit and maximum number of UIDs per H160 apply to this call.
 
 ## Deposits and limits
 

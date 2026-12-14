@@ -14,6 +14,41 @@ use frame_support::traits::{Contains, Everything, InsideBoth, InstanceFilter};
 use frame_support::weights::Weight;
 use frame_support::weights::constants::RocksDbWeight;
 use frame_support::{PalletId, derive_impl};
+
+/// The bare `DispatchError` of a failed dispatch, with or without post-dispatch info.
+pub trait BareDispatchError {
+    fn bare(self) -> sp_runtime::DispatchError;
+}
+
+impl BareDispatchError for sp_runtime::DispatchError {
+    fn bare(self) -> sp_runtime::DispatchError {
+        self
+    }
+}
+
+impl BareDispatchError for frame_support::dispatch::DispatchErrorWithPostInfo {
+    fn bare(self) -> sp_runtime::DispatchError {
+        self.error
+    }
+}
+
+/// `assert_noop!` for dispatchables that report actual weight on failure (spec 469):
+/// compares the error only, ignoring the post-dispatch info, and checks storage is
+/// untouched.
+#[macro_export]
+macro_rules! assert_noop_ignore_postinfo {
+    ($x:expr, $y:expr $(,)?) => {
+        let h = sp_io::storage::root(sp_runtime::StateVersion::V1);
+        match $x {
+            Ok(_) => panic!("expected Err({:?}), got Ok", $y),
+            Err(err) => assert_eq!(
+                $crate::tests::mock::BareDispatchError::bare(err),
+                sp_runtime::DispatchError::from($y)
+            ),
+        }
+        assert_eq!(h, sp_io::storage::root(sp_runtime::StateVersion::V1));
+    };
+}
 use frame_support::{
     assert_ok, parameter_types,
     traits::{Hooks, PrivilegeCmp},
@@ -31,7 +66,11 @@ use sp_runtime::{
     BuildStorage, Percent,
     traits::{BlakeTwo256, IdentityLookup},
 };
-use sp_std::{cell::RefCell, cmp::Ordering, sync::OnceLock};
+use sp_std::{
+    cell::{Cell, RefCell},
+    cmp::Ordering,
+    sync::OnceLock,
+};
 use sp_tracing::tracing_subscriber;
 use substrate_fixed::types::U64F64;
 use subtensor_runtime_common::{AuthorshipInfo, ConstTao, NetUid, TaoBalance};
@@ -48,8 +87,20 @@ impl Get<u32> for TestMaxFields {
 
 pub struct TestCanCommit;
 impl pallet_commitments::CanCommit<U256> for TestCanCommit {
-    fn can_commit(_netuid: NetUid, _who: &U256) -> bool {
-        true
+    type Error = crate::Error<Test>;
+
+    fn validate(netuid: NetUid, who: &U256) -> Result<(), Self::Error> {
+        if !SubtensorModule::if_subnet_exist(netuid) {
+            return Err(crate::Error::<Test>::SubnetNotExists);
+        }
+        if !SubtensorModule::is_hotkey_registered_on_network(netuid, who) {
+            return Err(crate::Error::<Test>::HotKeyNotRegisteredInSubNet);
+        }
+        Ok(())
+    }
+
+    fn validation_weight() -> Weight {
+        <Test as frame_system::Config>::DbWeight::get().reads(2)
     }
 }
 
@@ -133,7 +184,7 @@ impl pallet_balances::Config for Test {
     type WeightInfo = ();
     type MaxReserves = ();
     type ReserveIdentifier = ();
-    type RuntimeHoldReason = ();
+    type RuntimeHoldReason = RuntimeHoldReason;
     type FreezeIdentifier = ();
     type MaxFreezes = ();
 }
@@ -143,6 +194,7 @@ impl pallet_shield::Config for Test {
     type FindAuthors = ();
     type RuntimeCall = RuntimeCall;
     type ExtrinsicDecryptor = ();
+    type CarrierLocator = ();
     type WeightInfo = ();
 }
 
@@ -223,8 +275,11 @@ impl AuthorshipInfo<U256> for MockAuthorshipProvider {
 parameter_types! {
     pub const InitialMinAllowedWeights: u16 = 0;
     pub const InitialEmissionValue: u16 = 0;
+    // Same block budget as the runtime (`MAXIMUM_BLOCK_WEIGHT`, 4 s of ref time), so
+    // tests that compare declared extrinsic weights against `max_extrinsic` see the
+    // real limit.
     pub BlockWeights: limits::BlockWeights = limits::BlockWeights::with_sensible_defaults(
-        Weight::from_parts(2_000_000_000_000, u64::MAX),
+        Weight::from_parts(4_000_000_000_000, u64::MAX),
         Perbill::from_percent(75),
     );
     pub const ExistentialDeposit: Balance = TaoBalance::new(1);
@@ -281,7 +336,9 @@ parameter_types! {
     pub const InitialRAORecycledForRegistration: u64 = 0;
     pub const InitialNetworkImmunityPeriod: u64 = 1_296_000;
     pub const InitialNetworkMinLockCost: u64 = 100_000_000_000;
-    pub const InitialSubnetOwnerCut: u16 = 0; // 0%. 100% of rewards go to validators + miners.
+    // 0%: 100% of rewards go to validators + miners. `static` so emission-weight
+    // tests can raise it to the mainnet 18% and exercise the leased-subnet floor.
+    pub static InitialSubnetOwnerCut: u16 = 0;
     pub const InitialNetworkLockReductionInterval: u64 = 2; // 2 blocks.
     pub const InitialNetworkRateLimit: u64 = 0;
     pub const InitialKeySwapCost: u64 = 1_000_000_000;
@@ -306,7 +363,39 @@ parameter_types! {
     pub const MaxEpochsPerBlock: u8 = 32;
 }
 
+parameter_types! {
+    pub static ProtectedOwnerAccounts: Vec<U256> = Vec::new();
+    pub static BlockedEthereumAuthorities: Vec<sp_core::H160> = Vec::new();
+}
+
+pub struct MockHotkeyOwnerPolicy;
+impl crate::HotkeyOwnerPolicy<U256> for MockHotkeyOwnerPolicy {
+    fn allows_owner(_coldkey: &U256, _hotkey: &U256) -> bool {
+        // Mirrors runtime: any coldkey may own any hotkey. Coldkey swaps stay gated.
+        true
+    }
+    fn allows_coldkey_swap(old: &U256, new: &U256) -> bool {
+        let protected = ProtectedOwnerAccounts::get();
+        !protected.contains(old) || protected.contains(new)
+    }
+    fn weight() -> Weight {
+        Weight::zero()
+    }
+    #[cfg(feature = "runtime-benchmarks")]
+    fn benchmark_pq_evm_account(address: sp_core::H160) -> Option<U256> {
+        Some(U256::from_big_endian(address.as_bytes()))
+    }
+    #[cfg(feature = "runtime-benchmarks")]
+    fn allows_pq_evm_association(who: &U256, hotkey: &U256, address: sp_core::H160) -> bool {
+        who == hotkey && Some(*who) == Self::benchmark_pq_evm_account(address)
+    }
+    fn allows_ethereum_authority(address: &sp_core::H160) -> bool {
+        !BlockedEthereumAuthorities::get().contains(address)
+    }
+}
+
 impl crate::Config for Test {
+    type HotkeyOwnerPolicy = MockHotkeyOwnerPolicy;
     type RuntimeCall = RuntimeCall;
     type Currency = Balances;
     type InitialIssuance = InitialIssuance;
@@ -384,12 +473,14 @@ impl crate::Config for Test {
     type MaxImmuneUidsPercentage = MaxImmuneUidsPercentage;
     type CommitmentsInterface = CommitmentsI;
     type AlphaAssets = AlphaAssets;
+    type Lending = ();
     type EvmKeyAssociateRateLimit = EvmKeyAssociateRateLimit;
     type AuthorshipProvider = MockAuthorshipProvider;
     type SubtensorPalletId = SubtensorPalletId;
     type BurnAccountId = BurnAccountId;
     type InitialMaxEpochsPerBlock = MaxEpochsPerBlock;
     type WeightInfo = ();
+    type LegacyAlphaCompatibility = frame_support::traits::ConstBool<true>;
 }
 
 // Swap-related parameter types
@@ -424,6 +515,7 @@ impl pallet_commitments::Config for Test {
     type InitialDeposit = ConstTao<0>;
     type FieldDeposit = ConstTao<0>;
     type TempoInterface = MockTempoInterface;
+    type CommitBurn = SubtensorModule;
 }
 
 pub struct OriginPrivilegeCmp;
@@ -435,12 +527,22 @@ impl PrivilegeCmp<OriginCaller> for OriginPrivilegeCmp {
 }
 
 pub struct CommitmentsI;
-impl CommitmentsInterface for CommitmentsI {
+impl CommitmentsInterface<AccountId> for CommitmentsI {
     fn purge_netuid(
         netuid: NetUid,
         weight_meter: &mut frame_support::weights::WeightMeter,
     ) -> bool {
-        CommitmentsPallet::<Test>::purge_netuid(netuid, weight_meter)
+        CommitmentsPallet::<Test>::purge_channel_netuid(netuid, weight_meter)
+            && CommitmentsPallet::<Test>::purge_netuid(netuid, weight_meter)
+    }
+
+    fn purge_neuron(netuid: NetUid, account: &AccountId) {
+        CommitmentsPallet::<Test>::purge_neuron(netuid, account);
+        CommitmentsPallet::<Test>::purge_channel_neuron(netuid, account);
+    }
+
+    fn swap_neuron(netuid: NetUid, old_hotkey: &AccountId, new_hotkey: &AccountId) {
+        CommitmentsPallet::<Test>::swap_neuron(netuid, old_hotkey, new_hotkey);
     }
 }
 
@@ -466,6 +568,8 @@ impl pallet_scheduler::Config for Test {
 }
 
 impl pallet_utility::Config for Test {
+    type SafeDerivationWeight = ();
+    type DerivedAccountPolicy = ();
     type RuntimeCall = RuntimeCall;
     type PalletsOrigin = OriginCaller;
     type WeightInfo = pallet_utility::weights::SubstrateWeight<Test>;
@@ -487,6 +591,144 @@ impl pallet_preimage::Config for Test {
 
 thread_local! {
     pub static PROXIES: RefCell<FakeProxier> = const { RefCell::new(FakeProxier(vec![])) };
+    /// Deterministic op counters for basket-flush asymptotics tests.
+    static BASKET_SWAP_OPS: Cell<u64> = const { Cell::new(0) };
+    static BASKET_QUOTE_OPS: Cell<u64> = const { Cell::new(0) };
+    static BASKET_WRITE_OPS: Cell<u64> = const { Cell::new(0) };
+    /// Storage steps of the deferred-dividend code that grow with the number of waiting
+    /// credits: rate states read, conversion records looked up, and debts loaded or stored.
+    static DEFERRED_DIVIDEND_OPS: Cell<u64> = const { Cell::new(0) };
+    /// Times that the rows and queued credits of a fund were counted for a claim.
+    static ROOT_CLAIM_FUND_COUNTS: Cell<u64> = const { Cell::new(0) };
+    /// When set, a claim sells deferred credits with the code of runtime 494.
+    static REFERENCE_DEFERRED_CLAIMS: Cell<bool> = const { Cell::new(false) };
+    /// How often the claims of deferred credits took each [`DeferredClaimPath`].
+    static DEFERRED_CLAIM_PATHS: Cell<DeferredClaimPaths> =
+        const { Cell::new(DeferredClaimPaths::NONE) };
+}
+
+/// A path of a claim of deferred credits that a test can count.
+#[derive(Clone, Copy)]
+pub enum DeferredClaimPath {
+    /// The claimant sold a part of one deferred credit.
+    Sale,
+    /// A sale took the whole credit, and its rate state was converted.
+    Converted,
+    /// A stake change went to the list of kept changes.
+    Kept,
+    /// The bound did not cover a stake change, so each later change goes to each debt.
+    NotCovered,
+    /// The product of the sum of the kept changes did not fit, so each change was added.
+    SingleProducts,
+}
+
+/// One counter for each [`DeferredClaimPath`].
+#[derive(Clone, Copy)]
+struct DeferredClaimPaths {
+    sale: u64,
+    converted: u64,
+    kept: u64,
+    not_covered: u64,
+    single_products: u64,
+}
+
+impl DeferredClaimPaths {
+    const NONE: Self = Self {
+        sale: 0,
+        converted: 0,
+        kept: 0,
+        not_covered: 0,
+        single_products: 0,
+    };
+
+    fn counter(&mut self, path: DeferredClaimPath) -> &mut u64 {
+        match path {
+            DeferredClaimPath::Sale => &mut self.sale,
+            DeferredClaimPath::Converted => &mut self.converted,
+            DeferredClaimPath::Kept => &mut self.kept,
+            DeferredClaimPath::NotCovered => &mut self.not_covered,
+            DeferredClaimPath::SingleProducts => &mut self.single_products,
+        }
+    }
+}
+
+pub fn reset_deferred_claim_paths() {
+    DEFERRED_CLAIM_PATHS.set(DeferredClaimPaths::NONE);
+}
+
+pub fn deferred_claim_path(path: DeferredClaimPath) -> u64 {
+    *DEFERRED_CLAIM_PATHS.get().counter(path)
+}
+
+pub(crate) fn note_deferred_claim_path(path: DeferredClaimPath) {
+    let mut paths = DEFERRED_CLAIM_PATHS.get();
+    *paths.counter(path) += 1;
+    DEFERRED_CLAIM_PATHS.set(paths);
+}
+
+/// Reset swap/quote/write counters used by pending-basket flush tests.
+pub fn reset_basket_op_counters() {
+    BASKET_SWAP_OPS.set(0);
+    BASKET_QUOTE_OPS.set(0);
+    BASKET_WRITE_OPS.set(0);
+}
+
+pub fn basket_swap_ops() -> u64 {
+    BASKET_SWAP_OPS.get()
+}
+
+pub fn basket_quote_ops() -> u64 {
+    BASKET_QUOTE_OPS.get()
+}
+
+pub fn basket_write_ops() -> u64 {
+    BASKET_WRITE_OPS.get()
+}
+
+pub(crate) fn inc_basket_swap_ops() {
+    BASKET_SWAP_OPS.set(BASKET_SWAP_OPS.get().saturating_add(1));
+}
+
+pub(crate) fn inc_basket_quote_ops() {
+    BASKET_QUOTE_OPS.set(BASKET_QUOTE_OPS.get().saturating_add(1));
+}
+
+pub(crate) fn inc_basket_write_ops() {
+    BASKET_WRITE_OPS.set(BASKET_WRITE_OPS.get().saturating_add(1));
+}
+
+pub fn reset_deferred_dividend_ops() {
+    DEFERRED_DIVIDEND_OPS.set(0);
+}
+
+pub fn deferred_dividend_ops() -> u64 {
+    DEFERRED_DIVIDEND_OPS.get()
+}
+
+pub(crate) fn inc_deferred_dividend_ops(steps: usize) {
+    DEFERRED_DIVIDEND_OPS.set(DEFERRED_DIVIDEND_OPS.get().saturating_add(steps as u64));
+}
+
+pub fn reset_root_claim_fund_counts() {
+    ROOT_CLAIM_FUND_COUNTS.set(0);
+}
+
+pub fn root_claim_fund_counts() -> u64 {
+    ROOT_CLAIM_FUND_COUNTS.get()
+}
+
+pub(crate) fn inc_root_claim_fund_counts() {
+    ROOT_CLAIM_FUND_COUNTS.set(ROOT_CLAIM_FUND_COUNTS.get().saturating_add(1));
+}
+
+/// Select the code that sells deferred credits in a claim: the code of runtime 494
+/// (`true`), which the equivalence tests use as the reference, or the current code.
+pub fn set_reference_deferred_claims(reference: bool) {
+    REFERENCE_DEFERRED_CLAIMS.set(reference);
+}
+
+pub(crate) fn reference_deferred_claims() -> bool {
+    REFERENCE_DEFERRED_CLAIMS.get()
 }
 
 pub struct FakeProxier(pub Vec<(U256, U256)>);
@@ -504,9 +746,21 @@ impl ProxyInterface<U256> for FakeProxier {
         lease: &AccountId,
     ) -> DispatchResult {
         PROXIES.with_borrow_mut(|proxies| {
-            proxies.0.retain(|(b, l)| b != beneficiary && l != lease);
-        });
-        Ok(())
+            let before = proxies.0.len();
+            proxies.0.retain(|(b, l)| b != beneficiary || l != lease);
+            if proxies.0.len() == before {
+                return Err(sp_runtime::DispatchError::Other("NotFound"));
+            }
+            Ok(())
+        })
+    }
+
+    fn has_lease_beneficiary_proxy(lease: &AccountId, beneficiary: &AccountId) -> bool {
+        PROXIES.with_borrow(|proxies| proxies.0.contains(&(*lease, *beneficiary)))
+    }
+
+    fn has_delegator_proxies(_delegator: &AccountId) -> bool {
+        false
     }
 }
 
@@ -521,6 +775,7 @@ parameter_types! {
 }
 
 impl pallet_crowdloan::Config for Test {
+    type FinalizationCallFilter = frame_support::traits::Everything;
     type PalletId = CrowdloanPalletId;
     type Currency = Balances;
     type RuntimeCall = RuntimeCall;
@@ -551,6 +806,8 @@ parameter_types! {
 }
 
 impl pallet_proxy::Config for Test {
+    type SafeDerivationWeight = ();
+    type AccountPolicy = frame_support::traits::Everything;
     type RuntimeCall = RuntimeCall;
     type Currency = Balances;
     type ProxyType = subtensor_runtime_common::ProxyType;
@@ -566,9 +823,19 @@ impl pallet_proxy::Config for Test {
 }
 
 impl InstanceFilter<RuntimeCall> for subtensor_runtime_common::ProxyType {
-    fn filter(&self, _c: &RuntimeCall) -> bool {
-        // In tests, allow all proxy types to pass through
-        true
+    fn filter(&self, c: &RuntimeCall) -> bool {
+        // Most pallet tests are not proxy-policy tests. Keep their permissive
+        // behavior, but model the production Lock grant exactly so lock
+        // lifecycle tests exercise the pallet-proxy dispatch boundary.
+        match self {
+            subtensor_runtime_common::ProxyType::Lock => matches!(
+                c,
+                RuntimeCall::SubtensorModule(crate::Call::lock_stake { .. })
+                    | RuntimeCall::SubtensorModule(crate::Call::move_lock { .. })
+                    | RuntimeCall::SubtensorModule(crate::Call::set_perpetual_lock { .. })
+            ),
+            _ => true,
+        }
     }
     fn is_superset(&self, o: &Self) -> bool {
         match (self, o) {
@@ -679,12 +946,23 @@ pub fn init_logs_for_tests() {
 #[allow(dead_code)]
 // Build genesis storage according to the mock runtime.
 pub fn new_test_ext(block_number: BlockNumber) -> sp_io::TestExternalities {
+    ProtectedOwnerAccounts::set(Vec::new());
+    BlockedEthereumAuthorities::set(Vec::new());
     init_logs_for_tests();
     let t = frame_system::GenesisConfig::<Test>::default()
         .build_storage()
         .unwrap();
     let mut ext = sp_io::TestExternalities::new(t);
-    ext.execute_with(|| System::set_block_number(block_number));
+    ext.execute_with(|| {
+        System::set_block_number(block_number);
+        // The mock never advances `SubnetMovingPrice` (it stays at its zero default unless
+        // a test sets it), so at the guarded mark every alpha row would read as claim dust
+        // and no redemption test could sell anything. Tests start with the dust floors off;
+        // `tests::claim_root_dust` pins the chain defaults explicitly, with priced pools.
+        BasketClaimRowDustCapTao::<Test>::put(0);
+        BasketClaimRowDustBps::<Test>::put(0);
+        BasketClaimSliceDustTao::<Test>::put(0);
+    });
     ext
 }
 
@@ -874,13 +1152,13 @@ pub fn register_ok_neuron(
     let result = SubtensorModule::burned_register(origin.clone(), netuid, hotkey_account_id);
 
     match result {
-        Ok(()) => {
+        Ok(_) => {
             // success
         }
         Err(e)
-            if e == Error::<Test>::TooManyRegistrationsThisInterval.into()
-                || e == Error::<Test>::NotEnoughBalanceToStake.into()
-                || e == Error::<Test>::ZeroBalanceAfterWithdrawn.into() =>
+            if e.error == Error::<Test>::TooManyRegistrationsThisInterval.into()
+                || e.error == Error::<Test>::NotEnoughBalanceToStake.into()
+                || e.error == Error::<Test>::ZeroBalanceAfterWithdrawn.into() =>
         {
             // Re-top-up and retry once (burn can be state-dependent).
             top_up_for_burn(netuid, coldkey_account_id);
@@ -913,6 +1191,19 @@ pub fn add_network(netuid: NetUid, tempo: u16, _modality: u16) {
     BurnIncreaseMult::<Test>::insert(netuid, U64F64::from_num(1));
 }
 
+/// Set the subnet's owner emission share from a legacy `u16 / u16::MAX` cut,
+/// splitting the remainder evenly between validators and miners. Bypasses the
+/// extrinsic rules so tests can exercise extreme cuts (0% and 100%).
+#[allow(dead_code)]
+pub fn set_subnet_owner_cut_for_test(netuid: NetUid, cut: u16) {
+    SubtensorModule::set_subnet_emission_weights_unchecked(
+        netuid,
+        SubtensorModule::emission_weights_with_owner(
+            SubtensorModule::scale_u16_fraction_to_emission_weight(cut),
+        ),
+    );
+}
+
 #[allow(dead_code)]
 pub fn add_network_without_emission_block(netuid: NetUid, tempo: u16, _modality: u16) {
     SubtensorModule::init_new_network(netuid, tempo);
@@ -937,7 +1228,8 @@ pub fn add_network_disable_subtoken(netuid: NetUid, tempo: u16, _modality: u16) 
 pub fn add_dynamic_network(hotkey: &U256, coldkey: &U256) -> NetUid {
     let netuid = SubtensorModule::get_next_netuid();
     let lock_cost = SubtensorModule::get_network_lock_cost();
-    add_balance_to_coldkey_account(coldkey, lock_cost.into());
+    // Registration now requires the full price in addition to keep-alive ED.
+    add_balance_to_coldkey_account(coldkey, lock_cost.saturating_add(ExistentialDeposit::get()));
     TotalIssuance::<Test>::mutate(|total_issuance| {
         *total_issuance = total_issuance.saturating_add(lock_cost);
     });
@@ -961,7 +1253,7 @@ pub fn add_dynamic_network(hotkey: &U256, coldkey: &U256) -> NetUid {
 pub fn add_dynamic_network_without_emission_block(hotkey: &U256, coldkey: &U256) -> NetUid {
     let netuid = SubtensorModule::get_next_netuid();
     let lock_cost = SubtensorModule::get_network_lock_cost();
-    add_balance_to_coldkey_account(coldkey, lock_cost.into());
+    add_balance_to_coldkey_account(coldkey, lock_cost.saturating_add(ExistentialDeposit::get()));
     TotalIssuance::<Test>::mutate(|total_issuance| {
         *total_issuance = total_issuance.saturating_add(lock_cost);
     });
@@ -1001,8 +1293,10 @@ pub fn setup_neuron_with_stake(netuid: NetUid, hotkey: U256, coldkey: U256, stak
 
 #[allow(dead_code)]
 pub fn wait_set_pending_children_cooldown(netuid: NetUid) {
-    let cooldown = DefaultPendingCooldown::<Test>::get();
-    step_block(cooldown as u16); // Wait for cooldown to pass
+    // Delay is min(PendingChildKeyCooldown, tempo); advance past the cool-down block.
+    let delay =
+        PendingChildKeyCooldown::<Test>::get().min(u64::from(SubtensorModule::get_tempo(netuid)));
+    step_block((delay as u16).saturating_add(1)); // Wait for cooldown to pass
     step_epochs(1, netuid); // Run next epoch
 }
 
@@ -1044,8 +1338,8 @@ pub fn mock_set_children_no_epochs(netuid: NetUid, parent: &U256, child_vec: &[(
     let backup_block = SubtensorModule::get_current_block_as_u64();
     PendingChildKeys::<Test>::insert(netuid, parent, (child_vec, 0));
     FirstEmissionBlockNumber::<Test>::insert(netuid, 0);
-    let cooldown = PendingChildKeyCooldown::<Test>::get();
-    System::set_block_number(cooldown + 1);
+    // cool_down_block is 0; any block > 0 lets do_set_pending_children apply.
+    System::set_block_number(1);
     SubtensorModule::do_set_pending_children(netuid);
     System::set_block_number(backup_block);
 }
@@ -1209,6 +1503,21 @@ pub fn add_balance_to_coldkey_account(coldkey: &U256, tao: TaoBalance) {
     }
 }
 
+/// Drives a coldkey's stored share `S` above the pool denominator `D` (S/D = `factor`).
+/// This is the divergent state that accumulated rounding drift can produce. It lets tests
+/// prove that the value cap and the real-debit accounting hold even when the raw quote
+/// `V * S / D` would exceed the whole pool value `V`.
+#[allow(dead_code)]
+pub fn inflate_alpha_share(hotkey: &U256, coldkey: &U256, netuid: NetUid, factor: u32) {
+    let denominator = TotalHotkeySharesV2::<Test>::get(hotkey, netuid);
+    assert!(!denominator.is_zero(), "share pool must be initialized");
+    let mut share = denominator.clone();
+    for _ in 1..factor {
+        share = share.add(&denominator).expect("share fits in SafeFloat");
+    }
+    AlphaV2::<Test>::insert((hotkey, coldkey, netuid), share);
+}
+
 #[allow(dead_code)]
 pub fn remove_balance_from_coldkey_account(coldkey: &U256, tao: TaoBalance) {
     let _ = SubtensorModule::burn_tao(coldkey, tao);
@@ -1325,6 +1634,21 @@ pub fn dissolve_cleanup_status(netuid: NetUid) -> DissolveCleanupStatus {
     let mut status = DissolveCleanupStatus::new(netuid);
     status.subnet_distributed_tao = Some(0);
     status
+}
+
+/// Assert the canonical per-subnet alpha-stake accounting invariant.
+pub fn assert_total_alpha_staked_invariant(netuid: NetUid) {
+    let summed = TotalHotkeyAlpha::<Test>::iter()
+        .filter(|(_, this_netuid, _)| *this_netuid == netuid)
+        .fold(AlphaBalance::ZERO, |total, (_, _, alpha)| {
+            total.saturating_add(alpha)
+        });
+
+    assert_eq!(
+        TotalAlphaStaked::<Test>::get(netuid),
+        summed,
+        "TotalAlphaStaked must equal the sum of TotalHotkeyAlpha for netuid {netuid}"
+    );
 }
 
 /// Runs `get_total_alpha_value` then `settle_stakes` with one shared dissolve status.

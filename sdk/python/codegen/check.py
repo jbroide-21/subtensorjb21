@@ -69,10 +69,27 @@ COVERED_PALLETS = (
     "Commitments",
     "AdminUtils",
     "Contracts",
+    "HashedAccounts",
+    "Lending",
 )
 
 RAW_ONLY: dict[str, set[str]] = {
+    # Ordinary funding and migration intents insert registration automatically
+    # when they have the recipient descriptor. Expose standalone sponsorship
+    # through the raw call surface, not a second wallet-creation workflow.
+    "HashedAccounts": {
+        "register",
+        "check_registered",
+        "check_registration_deposit",
+        # Composite protection is composed by MultisigGroup and derivative
+        # helpers, with the exact call approved by its actual authority.
+        "register_derived",
+        "register_derived_sponsored",
+        "check_derived",
+    },
     "SubtensorModule": {
+        # Both the mapped H160 wallet and its hotkey approve this call via Multisig.
+        "associate_pq_evm_key",
         # sudo/admin/root-origin operations — deliberately not agent-executable
         "sudo_set_max_childkey_take",
         "sudo_set_min_childkey_take",
@@ -85,34 +102,29 @@ RAW_ONLY: dict[str, set[str]] = {
         # reveal_weights is wrapped by the RevealWeights intent for salt commits)
         "set_weights",
         "commit_weights",
-        "commit_mechanism_weights",
-        "reveal_mechanism_weights",
         "commit_crv3_mechanism_weights",
         "commit_timelocked_weights",
         "batch_set_weights",
         "batch_commit_weights",
         "batch_reveal_weights",
-        # PoW registration — out of scope by design (faucet is testnet-only;
-        # present on fast-runtime / localnet metadata, absent from finney)
+        # Legacy uncapped registrations; BurnedRegister sends register_limit.
         "register",
-        "faucet",
-        # Direct basket deposit — agent surface still uses claim_root / stake
-        # intents; reachable via raw compose until a dedicated intent lands
-        "stake_into_basket",
-        # coldkey swap: announce/execute/clear/dispute are wrapped by intents; these
-        # remain raw — deprecated (schedule) or root-only (reset, arbitrary swap)
+        "burned_register",
+        # coldkey swap: swap/execute/clear/dispute/release are wrapped by
+        # intents; these remain raw — the closed announce calls, deprecated
+        # schedule, or root-only reset
+        "announce_coldkey_swap",
+        "announce_coldkey_swap_v2",
         "reset_coldkey_swap",
+        "reset_coldkey_swap_keep_locked",
         "schedule_swap_coldkey",
-        "swap_coldkey",
         "swap_hotkey_v2",
-        # locks / liquidity-adjacent (lock_stake, move_lock, set_perpetual_lock
-        # are wrapped by lock intents)
-        "set_reject_locked_alpha",
+        # locks / liquidity-adjacent (lock_stake, move_lock, set_perpetual_lock,
+        # set_reject_locked_alpha are wrapped by lock intents)
         # alpha burn/recycle + buyback variants (add_stake_burn is wrapped)
         "burn_alpha",
         "recycle_alpha",
         "remove_stake_full_limit",
-        "register_limit",
         # identity / metadata / misc (set_identity / set_subnet_identity /
         # update_symbol are wrapped)
         "register_network_with_identity",
@@ -124,6 +136,8 @@ RAW_ONLY: dict[str, set[str]] = {
         # updates go through AdminUtils.sudo_set_tempo / sudo_set_activity_cutoff_factor.
         "set_tempo",
         "set_activity_cutoff_factor",
+        # TAO/USD price feed — signed by the oracle only, not agent-executable
+        "feed_tao_usd_price",
     },
     "Balances": {
         # force_* are root-origin; burn/upgrade are niche
@@ -141,6 +155,8 @@ RAW_ONLY: dict[str, set[str]] = {
         "force_batch",
         # origin/dispatch plumbing — niche
         "as_derivative",
+        "as_protected_derivative",
+        "as_safe_derivative",
         "dispatch_as",
         "dispatch_as_fallible",
         "if_else",
@@ -149,6 +165,7 @@ RAW_ONLY: dict[str, set[str]] = {
     "Multisig": {
         # deposit maintenance — niche; the four multisig operations are wrapped
         "poke_deposit",
+        "poke_deposit_safe",
     },
     "Swap": {
         # all user LP calls are DEPRECATED on-chain (per runtime metadata docs);
@@ -161,12 +178,10 @@ RAW_ONLY: dict[str, set[str]] = {
         "toggle_user_liquidity",
     },
     "LimitOrders": {
-        # signed Order payloads (constructed off-chain) and admin-gated execution;
-        # not a fit for a declarative intent. Reachable via the raw-call escape hatch.
-        "cancel_order",
-        "execute_orders",
-        "execute_batched_orders",
+        # Order execution and owner-authorized operations have intents.
+        # Administrative maintenance remains available as raw calls.
         "set_pallet_status",
+        "prune_linked_output",
     },
     "MevShield": {
         # submit_encrypted is exposed via client.submit_shielded (a submission mode,
@@ -197,11 +212,8 @@ RAW_ONLY: dict[str, set[str]] = {
         # the dispatch wrapper itself — used by the executor's proxy signing
         # mode (proxy_for=...), not expressed as a standalone intent
         "proxy",
-        # announced-proxy flow (non-zero delay): proxy_announced is wrapped;
-        # announce/reject/remove remain raw
-        "announce",
-        "reject_announcement",
-        "remove_announcement",
+        # announced-proxy flow (non-zero delay): announce / reject / remove /
+        # proxy_announced are wrapped by intents (protected-account UX)
         # pure (keyless) proxies are wrapped (create_pure/kill_pure); deposit
         # maintenance stays raw — niche
         "poke_deposit",
@@ -219,6 +231,13 @@ RAW_ONLY: dict[str, set[str]] = {
         # Enumerated explicitly (not computed) so a newly added unwrapped call is
         # flagged as missing and requires a deliberate wrap-or-raw-only decision.
         "schedule_grandpa_change",
+        "schedule_legacy_grandpa_change",
+        "register_pq_authority",
+        "activate_pq_consensus",
+        "cancel_pq_consensus_activation",
+        "force_activate_pq_consensus",
+        "clear_pq_authority_registrations",
+        "remove_pq_authority",
         # legacy absolute-blocks cutoff — superseded by the owner-settable
         # `sudo_set_activity_cutoff_factor` (per-mille of tempo), which the
         # SetHyperparameter intent wraps as `activity_cutoff_factor`
@@ -238,7 +257,9 @@ RAW_ONLY: dict[str, set[str]] = {
         "sudo_set_emission_bar_rank",
         "sudo_set_emission_gate_exponent",
         "sudo_set_evm_chain_id",
+        "sudo_set_gamma_enabled",
         "sudo_set_kappa",
+        "sudo_set_liquid_alpha_consensus_mode",
         "sudo_set_lock_reduction_interval",
         "sudo_set_max_allowed_validators",
         "sudo_set_max_epochs_per_block",
@@ -247,6 +268,8 @@ RAW_ONLY: dict[str, set[str]] = {
         # still reachable via `btcli call` if needed
         "sudo_set_mechanism_emission_split",
         "sudo_set_max_registrations_per_block",
+        # root-only Yuma timelocked commit queue cap
+        "sudo_set_max_timelocked_commits_per_hotkey",
         "sudo_set_min_allowed_uids",
         "sudo_set_min_delegate_take",
         "sudo_set_min_difficulty",
@@ -255,21 +278,42 @@ RAW_ONLY: dict[str, set[str]] = {
         "sudo_set_network_immunity_period",
         "sudo_set_network_min_lock_cost",
         "sudo_set_network_rate_limit",
-        "sudo_set_network_registration_allowed",
         "sudo_set_nominator_min_required_stake",
         "sudo_set_owner_hparam_rate_limit",
         "sudo_set_rao_recycled",
         "sudo_set_recycle_or_burn",
+        # basket concentration cap (swap_basket guardrail) — root-only, no semantic wrapper
+        "sudo_set_basket_concentration_cap",
+        # validator basket trading gates and budget — root-only governance toggles
+        "sudo_set_basket_trading_enabled",
+        "sudo_set_hashed_accounts_enabled",
+        "sudo_set_hashed_account_registration_deposit",
+        "sudo_set_basket_trading_frozen",
+        "sudo_set_basket_daily_turnover_cap",
+        "sudo_set_basket_liquidity_cap",
+        "sudo_set_basket_min_trade_tao",
+        "sudo_set_basket_trade_max_slippage_bps",
+        "sudo_set_basket_trade_price_reference",
+        "sudo_set_basket_trade_refill_blocks",
+        "sudo_set_basket_claim_dust",
         "sudo_set_sn_owner_hotkey",
         "sudo_set_stake_threshold",
         "sudo_set_start_call_delay",
+        # superseded by v2, which the SetSubnetEmissionWeights intent sends
+        "sudo_set_subnet_emission_weights",
+        # global owner-update interval for the emission weight vector — root-only
+        "sudo_set_subnet_emission_weights_rate_limit",
         "sudo_set_subnet_limit",
         "sudo_set_subnet_moving_alpha",
+        # owner-cut setters deprecated by the emission weight vector (both always
+        # fail with Error::Deprecated; use SetSubnetEmissionWeights)
         "sudo_set_subnet_owner_cut",
+        "sudo_set_owner_cut_enabled",
         "sudo_set_subtoken_enabled",
         "sudo_set_tao_flow_cutoff",
         "sudo_set_tao_flow_normalization_exponent",
         "sudo_set_tao_flow_smoothing_factor",
+        "sudo_set_tao_usd_price_oracle",
         "sudo_set_target_registrations_per_interval",
         "sudo_set_total_issuance",
         "sudo_set_tx_delegate_take_rate_limit",
@@ -277,6 +321,7 @@ RAW_ONLY: dict[str, set[str]] = {
         "sudo_set_weights_set_rate_limit",
         "sudo_toggle_evm_precompile",
         "swap_authorities",
+        "swap_legacy_authorities",
     },
     "Contracts": {
         # ink/WASM contract execution — use Ethereum tooling or the raw-call

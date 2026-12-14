@@ -3,12 +3,11 @@
 use core::num::NonZeroU64;
 
 use frame_support::{
-    PalletId, assert_ok, derive_impl, parameter_types,
+    BoundedVec, PalletId, assert_ok, derive_impl, parameter_types,
     traits::{Everything, Hooks, PrivilegeCmp},
 };
 use frame_system::{self as system};
 use frame_system::{EnsureRoot, limits};
-use sp_consensus_aura::sr25519::AuthorityId as AuraId;
 use sp_consensus_grandpa::AuthorityList as GrandpaAuthorityList;
 use sp_core::U256;
 use sp_core::{ConstU64, H256};
@@ -20,6 +19,7 @@ use sp_runtime::{
 use sp_std::cmp::Ordering;
 use sp_weights::Weight;
 use substrate_fixed::types::U64F64;
+use subtensor_pq_consensus::PqAuthorityId as AuraId;
 use subtensor_runtime_common::{AuthorshipInfo, ConstTao, NetUid, TaoBalance};
 
 type Block = frame_system::mocking::MockBlock<Test>;
@@ -38,6 +38,7 @@ frame_support::construct_runtime!(
         Swap: pallet_subtensor_swap::{Pallet, Call, Storage, Event<T>} = 9,
         Preimage: pallet_preimage::{Pallet, Call, Storage, Event<T>} = 10,
         Crowdloan: pallet_crowdloan::{Pallet, Call, Storage, Event<T>} = 11,
+        CommitmentsPallet: pallet_commitments = 13,
     }
 );
 
@@ -170,6 +171,7 @@ parameter_types! {
 }
 
 impl pallet_subtensor::Config for Test {
+    type HotkeyOwnerPolicy = ();
     type RuntimeCall = RuntimeCall;
     type Currency = Balances;
     type InitialIssuance = InitialIssuance;
@@ -233,6 +235,7 @@ impl pallet_subtensor::Config for Test {
     type Yuma3On = InitialYuma3On;
     type Preimages = ();
     type AlphaAssets = AlphaAssets;
+    type Lending = ();
     type InitialColdkeySwapAnnouncementDelay = InitialColdkeySwapAnnouncementDelay;
     type InitialColdkeySwapReannouncementDelay = InitialColdkeySwapReannouncementDelay;
     type InitialDissolveNetworkScheduleDuration = InitialDissolveNetworkScheduleDuration;
@@ -253,6 +256,7 @@ impl pallet_subtensor::Config for Test {
     type BurnAccountId = BurnAccountId;
     type InitialMaxEpochsPerBlock = MaxEpochsPerBlock;
     type WeightInfo = ();
+    type LegacyAlphaCompatibility = frame_support::traits::ConstBool<false>;
 }
 
 parameter_types! {
@@ -280,6 +284,7 @@ parameter_types! {
 }
 
 impl pallet_crowdloan::Config for Test {
+    type FinalizationCallFilter = frame_support::traits::Everything;
     type PalletId = CrowdloanPalletId;
     type Currency = Balances;
     type RuntimeCall = RuntimeCall;
@@ -381,34 +386,158 @@ impl PrivilegeCmp<OriginCaller> for OriginPrivilegeCmp {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MaxCommitFields;
+impl frame_support::traits::Get<u32> for MaxCommitFields {
+    fn get() -> u32 {
+        16
+    }
+}
+impl scale_info::TypeInfo for MaxCommitFields {
+    type Identity = Self;
+    fn type_info() -> scale_info::Type {
+        scale_info::Type::builder()
+            .path(scale_info::Path::new("MaxCommitFields", module_path!()))
+            .composite(scale_info::build::Fields::unit())
+    }
+}
+
+pub struct TestCanCommit;
+impl pallet_commitments::CanCommit<U256> for TestCanCommit {
+    type Error = pallet_subtensor::Error<Test>;
+    fn validate(_: NetUid, _: &U256) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn validation_weight() -> Weight {
+        Weight::zero()
+    }
+}
+
+pub struct TestTempo;
+impl pallet_commitments::GetTempoInterface for TestTempo {
+    fn get_epoch_index(_: NetUid, block: u64) -> u64 {
+        block / 360
+    }
+}
+
+impl pallet_commitments::Config for Test {
+    type Currency = Balances;
+    type WeightInfo = ();
+    type CanCommit = TestCanCommit;
+    type OnMetadataCommitment = ();
+    type MaxFields = MaxCommitFields;
+    type InitialDeposit = ConstTao<0>;
+    type FieldDeposit = ConstTao<0>;
+    type TempoInterface = TestTempo;
+    type CommitBurn = SubtensorModule;
+}
+
 pub struct CommitmentsI;
-impl pallet_subtensor::CommitmentsInterface for CommitmentsI {
+impl pallet_subtensor::CommitmentsInterface<AccountId> for CommitmentsI {
     fn purge_netuid(
         _netuid: NetUid,
         _weight_meter: &mut frame_support::weights::WeightMeter,
     ) -> bool {
         true
     }
+
+    fn purge_neuron(_netuid: NetUid, _account: &AccountId) {}
+
+    fn swap_neuron(_netuid: NetUid, _old_hotkey: &AccountId, _new_hotkey: &AccountId) {}
 }
 
 pub struct GrandpaInterfaceImpl;
 impl crate::GrandpaInterface<Test> for GrandpaInterfaceImpl {
+    fn authorities() -> sp_consensus_grandpa::AuthorityList {
+        Grandpa::grandpa_authorities()
+    }
+
+    fn current_set_id() -> u64 {
+        Grandpa::current_set_id()
+    }
+
+    fn has_pending_change() -> bool {
+        pallet_grandpa::PendingChange::<Test>::exists()
+    }
+
     fn schedule_change(
         next_authorities: GrandpaAuthorityList,
         in_blocks: BlockNumber,
         forced: Option<BlockNumber>,
     ) -> sp_runtime::DispatchResult {
+        Grandpa::current_set_id()
+            .checked_add(1)
+            .ok_or(sp_runtime::ArithmeticError::Overflow)?;
         Grandpa::schedule_change(next_authorities, in_blocks, forced)
+    }
+}
+
+parameter_types! {
+    pub storage MockAuraAuthorities: Vec<AuraId> = Vec::new();
+    pub storage MockAuraPendingAuthorities: Option<(crate::Slot, Vec<AuraId>)> = None;
+    pub storage MockAuraSlot: u64 = 0;
+}
+
+pub struct MockAura;
+impl MockAura {
+    pub fn advance_slot(slot: u64) {
+        MockAuraSlot::set(&slot);
+        if let Some((activate_at, next)) = MockAuraPendingAuthorities::get()
+            && crate::Slot::from(slot) >= activate_at
+        {
+            MockAuraPendingAuthorities::set(&None);
+            MockAuraAuthorities::set(&next);
+        }
+    }
+}
+
+impl crate::AuraInterface<AuraId, ConstU32<32>> for MockAura {
+    fn change_authorities(new: BoundedVec<AuraId, ConstU32<32>>) {
+        MockAuraAuthorities::set(&new.into_inner());
+    }
+    fn schedule_authorities_change(
+        activate_at: crate::Slot,
+        new: BoundedVec<AuraId, ConstU32<32>>,
+    ) -> bool {
+        if new.is_empty() {
+            return false;
+        }
+        MockAuraPendingAuthorities::set(&Some((activate_at, new.into_inner())));
+        true
+    }
+    fn cancel_scheduled_authorities_change() {
+        MockAuraPendingAuthorities::set(&None);
+    }
+    fn pending_authorities() -> Option<(crate::Slot, BoundedVec<AuraId, ConstU32<32>>)> {
+        MockAuraPendingAuthorities::get()
+            .map(|(slot, list)| (slot, BoundedVec::truncate_from(list)))
+    }
+    fn authorities() -> BoundedVec<AuraId, ConstU32<32>> {
+        BoundedVec::truncate_from(MockAuraAuthorities::get())
+    }
+    fn current_slot() -> crate::Slot {
+        crate::Slot::from(MockAuraSlot::get())
+    }
+}
+
+parameter_types! {
+    pub storage MockRegistrationDeposit: TaoBalance = TaoBalance::new(200_000_000);
+}
+
+impl crate::RegistrationDepositInterface for MockRegistrationDeposit {
+    fn set(value: TaoBalance) {
+        MockRegistrationDeposit::set(&value);
     }
 }
 
 impl crate::Config for Test {
     type AuthorityId = AuraId;
     type MaxAuthorities = ConstU32<32>;
-    type Aura = ();
+    type Aura = MockAura;
     type Grandpa = GrandpaInterfaceImpl;
     type Balance = Balance;
     type WeightInfo = ();
+    type RegistrationDeposit = MockRegistrationDeposit;
 }
 
 parameter_types! {

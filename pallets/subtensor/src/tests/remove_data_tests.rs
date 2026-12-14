@@ -5,7 +5,7 @@ use crate::subnets::dissolution::DissolveCleanupStatus;
 use crate::*;
 use frame_support::{assert_ok, weights::Weight};
 use sp_core::U256;
-use subtensor_runtime_common::{AlphaBalance, TaoBalance};
+use subtensor_runtime_common::{AlphaBalance, MechId, NetUidStorageIndex, TaoBalance};
 use subtensor_swap_interface::SwapHandler;
 
 // Import required types from the correct locations
@@ -109,6 +109,24 @@ fn test_remove_data_for_dissolved_networks_all_phases() {
             AlphaBalance::from(lock_tao),
         ));
 
+        // Queue pending basket-deposit credits: the one for the dissolving netuid must be
+        // recycled+purged by the `NetworkPendingBasketDeposits` phase (otherwise a subnet
+        // reusing the netuid would inherit the old subnet's queued alpha), while the credit
+        // for an unrelated netuid must survive untouched.
+        let other_netuid = NetUid::from(u16::from(netuid).saturating_add(1));
+        let pending_alpha = AlphaBalance::from(12_345);
+        // Seed issuance so the dissolve-phase recycle has something to decrement.
+        SubnetAlphaOut::<Test>::insert(netuid, pending_alpha);
+        let issuance_before = pallet_alpha_assets::TotalAlphaIssuance::<Test>::get(netuid);
+        pallet_alpha_assets::TotalAlphaIssuance::<Test>::insert(
+            netuid,
+            issuance_before.saturating_add(pending_alpha),
+        );
+        PendingBasketDeposits::<Test>::insert(owner_hot, netuid, pending_alpha);
+        PendingBasketDeposits::<Test>::insert(owner_hot, other_netuid, AlphaBalance::from(777));
+        StakeMoveCooldownUntil::<Test>::insert(netuid, owner_hot, 100);
+        StakeMoveCooldownUntil::<Test>::insert(other_netuid, owner_hot, 100);
+
         // Now test the full dissolution cleanup process by running on_idle multiple times
         // until all phases complete
         let total_weight = Weight::from_parts(u64::MAX, u64::MAX);
@@ -145,6 +163,31 @@ fn test_remove_data_for_dissolved_networks_all_phases() {
 
         // Verify the subnet no longer exists
         assert!(!SubtensorModule::if_subnet_exist(netuid));
+        assert!(!StakeMoveCooldownUntil::<Test>::contains_key(
+            netuid, owner_hot
+        ));
+        assert!(StakeMoveCooldownUntil::<Test>::contains_key(
+            other_netuid,
+            owner_hot
+        ));
+
+        // The dissolved netuid's queued credit is gone; the unrelated netuid's survives.
+        assert!(!PendingBasketDeposits::<Test>::contains_key(
+            owner_hot, netuid
+        ));
+        assert_eq!(
+            PendingBasketDeposits::<Test>::get(owner_hot, other_netuid),
+            AlphaBalance::from(777)
+        );
+        // The queued credit is recycled before the completed generation is dropped;
+        // no alpha-asset counter from it may survive netuid reuse.
+        assert!(!pallet_alpha_assets::TotalAlphaIssuance::<Test>::contains_key(netuid));
+        assert!(!pallet_alpha_assets::AlphaBurned::<Test>::contains_key(
+            netuid
+        ));
+        assert!(!pallet_alpha_assets::AlphaRecycled::<Test>::contains_key(
+            netuid
+        ));
     });
 }
 
@@ -263,8 +306,41 @@ fn test_purge_netuid() {
             )
         ));
 
+        assert_ok!(CommitmentsPallet::<Test>::set_commitment_to(
+            <Test as frame_system::Config>::RuntimeOrigin::signed(owner_cold),
+            netuid,
+            MechId::MAIN,
+            3,
+            owner_hot,
+            Box::new(
+                CommitmentInfo::<<Test as pallet_commitments::Config>::MaxFields> {
+                    fields: BoundedVec::try_from(vec![Data::Raw(
+                        BoundedVec::try_from(vec![4, 5, 6]).unwrap()
+                    )])
+                    .unwrap(),
+                }
+            ),
+            TaoBalance::ZERO,
+        ));
+        pallet_commitments::CommitBurnConfig::<Test>::insert(
+            (NetUidStorageIndex::from(netuid), 3),
+            pallet_commitments::CommitBurnParameters {
+                enabled: true,
+                burn: 1u64.into(),
+                min_burn: 1u64.into(),
+                max_burn: 10u64.into(),
+                half_life: 1,
+                increase_mult: substrate_fixed::types::U64F64::from_num(1),
+                last_update_block: 0,
+            },
+        );
+
         // Verify commitment exists
         assert!(CommitmentsPallet::<Test>::commitment_of(netuid, owner_hot).is_some());
+        assert!(
+            CommitmentsPallet::<Test>::get_channel_commitment(netuid, MechId::MAIN, 3, &owner_hot,)
+                .is_some()
+        );
 
         // Test the purge function
         let w = Weight::from_parts(u64::MAX, u64::MAX);
@@ -278,6 +354,17 @@ fn test_purge_netuid() {
 
         // Verify commitment was purged
         assert!(CommitmentsPallet::<Test>::commitment_of(netuid, owner_hot).is_none());
+        assert!(
+            CommitmentsPallet::<Test>::get_channel_commitment(netuid, MechId::MAIN, 3, &owner_hot,)
+                .is_none()
+        );
+        assert!(
+            pallet_commitments::CommitBurnConfig::<Test>::get((
+                NetUidStorageIndex::from(netuid),
+                3
+            ))
+            .is_none()
+        );
     });
 }
 
@@ -800,6 +887,13 @@ fn test_clean_up_hotkey_swap_records() {
         let swap_block_other_new: u64 = 101;
         LastHotkeySwapOnNetuid::<Test>::insert(netuid_2, coldkey_other_new, swap_block_other_new);
 
+        let expired_hotkey = U256::from(5001);
+        let active_hotkey = U256::from(5002);
+        let other_hotkey = U256::from(5003);
+        StakeMoveCooldownUntil::<Test>::insert(netuid_1, expired_hotkey, block_number);
+        StakeMoveCooldownUntil::<Test>::insert(netuid_1, active_hotkey, block_number + 1);
+        StakeMoveCooldownUntil::<Test>::insert(netuid_2, other_hotkey, block_number);
+
         // Before calling the function, verify the records exist
         assert!(LastHotkeySwapOnNetuid::<Test>::contains_key(
             netuid_1,
@@ -843,6 +937,18 @@ fn test_clean_up_hotkey_swap_records() {
             LastHotkeySwapOnNetuid::<Test>::contains_key(netuid_2, coldkey_other_new),
             "Hotkey swap record for netuid_2 should remain untouched"
         );
+        assert!(!StakeMoveCooldownUntil::<Test>::contains_key(
+            netuid_1,
+            expired_hotkey
+        ));
+        assert!(StakeMoveCooldownUntil::<Test>::contains_key(
+            netuid_1,
+            active_hotkey
+        ));
+        assert!(StakeMoveCooldownUntil::<Test>::contains_key(
+            netuid_2,
+            other_hotkey
+        ));
 
         // We can also check that the weight returned is reasonable (non-zero and not max)
         // Note: Weight comparison is tricky, but we can at least check it's not zero
@@ -935,9 +1041,6 @@ fn test_remove_network_hotkey_and_owner_lock_maps() {
         DecayingHotkeyLock::<Test>::insert(netuid, hot_2, lock_state.clone());
         DecayingHotkeyLock::<Test>::insert(other_netuid, hot_1, lock_state.clone());
 
-        OwnerLock::<Test>::insert(netuid, lock_state.clone());
-        OwnerLock::<Test>::insert(other_netuid, lock_state);
-
         run_block_idle();
 
         assert!(!HotkeyLock::<Test>::contains_key(netuid, hot_1));
@@ -952,14 +1055,11 @@ fn test_remove_network_hotkey_and_owner_lock_maps() {
                 .is_none()
         );
 
-        assert!(!OwnerLock::<Test>::contains_key(netuid));
-
         assert!(HotkeyLock::<Test>::contains_key(other_netuid, hot_1));
         assert!(DecayingHotkeyLock::<Test>::contains_key(
             other_netuid,
             hot_1
         ));
-        assert!(OwnerLock::<Test>::contains_key(other_netuid));
     });
 }
 

@@ -55,6 +55,8 @@ impl pallet_aura::Config for Test {
 }
 
 impl pallet_subtensor_utility::Config for Test {
+    type SafeDerivationWeight = ();
+    type DerivedAccountPolicy = ();
     type RuntimeCall = RuntimeCall;
     type PalletsOrigin = OriginCaller;
     type WeightInfo = ();
@@ -101,6 +103,7 @@ impl pallet_shield::Config for Test {
     type FindAuthors = MockFindAuthors;
     type RuntimeCall = RuntimeCall;
     type ExtrinsicDecryptor = MockDecryptor;
+    type CarrierLocator = ();
     type WeightInfo = ();
 }
 

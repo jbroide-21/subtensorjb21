@@ -20,7 +20,7 @@ import {
     getTotalHotkeyAlpha,
     isSubtokenEnabled,
     rootRegister,
-    setRootWeights,
+    settleBasketDividends,
     startCall,
     sudoSetAdminFreezeWindow,
     sudoSetEmaPriceHalvingPeriod,
@@ -29,7 +29,6 @@ import {
     sudoSetSubnetMovingAlpha,
     sudoSetSubtokenEnabled,
     sudoSetTempo,
-    sudoSetWeightsSetRateLimit,
     tao,
     waitForBlocks,
 } from "../../utils";
@@ -90,11 +89,13 @@ describeSuite({
                 // root_sell_flag = sum(moving_prices) > 1.0
                 // Each subnet's moving price approaches 1.0 via EMA, so 2 subnets can exceed threshold
                 const netuid1 = await addNewSubnetwork(api, owner1Hotkey, owner1Coldkey);
-                await startCall(api, netuid1, owner1Coldkey);
+                // The independent fast EMA already runs while these pools are funded.
+                // settleBasketDividends reseeds it after the fixture's price jump.
+                await sudoSetSubtokenEnabled(api, netuid1, true);
                 log(`Created subnet 1 with netuid: ${netuid1}`);
 
                 const netuid2 = await addNewSubnetwork(api, owner2Hotkey, owner2Coldkey);
-                await startCall(api, netuid2, owner2Coldkey);
+                await sudoSetSubtokenEnabled(api, netuid2, true);
                 log(`Created subnet 2 with netuid: ${netuid2}`);
 
                 // Set short tempo for faster emission distribution
@@ -119,10 +120,8 @@ describeSuite({
                 // Set threshold to 0 to allow claiming any amount (claims consult the ROOT entry)
                 await sudoSetRootClaimThreshold(api, ROOT_NETUID, 0n);
 
-                // Register the validator on root and clear the weights rate limit so the
-                // basket vector can be set immediately.
+                // Register the validator on root so it earns root dividends into its fund.
                 await rootRegister(api, owner1Coldkey, owner1HotkeyAddress);
-                await sudoSetWeightsSetRateLimit(api, ROOT_NETUID, 0);
 
                 // Add stake to ROOT subnet for the staker (makes them eligible for root dividends)
                 const rootStakeAmount = tao(100);
@@ -134,16 +133,17 @@ describeSuite({
                 log(`Root stake: ${rootStake}`);
                 expect(rootStake, "Should have stake on root subnet").toBeGreaterThan(0n);
 
-                // The validator must set its basket weight vector for dividends to be deposited
-                // into the fund (otherwise they are recycled). Route them into subnet 1.
-                await setRootWeights(api, owner1Hotkey, [netuid1], [65535]);
-                log("Set root weights: 100% to netuid1");
+                // Root dividends accumulate in the validator's fund as alpha on the subnet
+                // they are earned on; nothing needs to be configured.
 
                 // Add stake to both dynamic subnets (owner stake to enable emissions flow)
                 const subnetStakeAmount = tao(50);
                 await addStake(api, owner1Coldkey, owner1HotkeyAddress, netuid1, subnetStakeAmount);
                 await addStake(api, owner2Coldkey, owner2HotkeyAddress, netuid2, subnetStakeAmount);
                 log(`Added ${subnetStakeAmount} owner stake to subnets ${netuid1} and ${netuid2}`);
+
+                await startCall(api, netuid1, owner1Coldkey);
+                await startCall(api, netuid2, owner2Coldkey);
 
                 // Snapshot the staker's ROOT stake before the claim (redemption pays to root).
                 const stakerRootStakeBefore = await getStake(
@@ -161,6 +161,8 @@ describeSuite({
                 const blocksToWait = 25;
                 log(`Waiting for ${blocksToWait} blocks for moving prices to converge and emissions to accumulate...`);
                 await waitForBlocks(api, blocksToWait);
+
+                await settleBasketDividends(api, owner1HotkeyAddress, [netuid1, netuid2]);
 
                 // Debug: Check key storage values
                 const subnetTaoRoot = await getSubnetTAO(api, ROOT_NETUID);
@@ -196,6 +198,8 @@ describeSuite({
                 const basketRate = await getBasketRate(api, owner1HotkeyAddress);
                 const basketShares = await getBasketShares(api, owner1HotkeyAddress);
                 log(`BasketRate: ${basketRate}, BasketShares: ${basketShares}`);
+                expect(basketRate, "Dividends must accrue before claiming").toBeGreaterThan(0n);
+                expect(basketShares, "The basket must have shares to redeem").toBeGreaterThan(0n);
 
                 // Call claim_root: redeems the staker's owed fund shares to ROOT stake.
                 await claimRoot(api, stakerColdkey);
@@ -257,11 +261,12 @@ describeSuite({
 
                 // Create TWO dynamic subnets
                 const netuid1 = await addNewSubnetwork(api, owner1Hotkey, owner1Coldkey);
-                await startCall(api, netuid1, owner1Coldkey);
+                // Seed the fast EMA only after all price-changing setup deposits.
+                await sudoSetSubtokenEnabled(api, netuid1, true);
                 log(`Created subnet 1 with netuid: ${netuid1}`);
 
                 const netuid2 = await addNewSubnetwork(api, owner2Hotkey, owner2Coldkey);
-                await startCall(api, netuid2, owner2Coldkey);
+                await sudoSetSubtokenEnabled(api, netuid2, true);
                 log(`Created subnet 2 with netuid: ${netuid2}`);
 
                 // Set short tempo for faster emission distribution
@@ -283,10 +288,8 @@ describeSuite({
                 // Set threshold to 0 to allow claiming any amount (claims consult the ROOT entry)
                 await sudoSetRootClaimThreshold(api, ROOT_NETUID, 0n);
 
-                // Register the validator on root and clear the weights rate limit so the
-                // basket vector can be set immediately.
+                // Register the validator on root so it earns root dividends into its fund.
                 await rootRegister(api, owner1Coldkey, owner1HotkeyAddress);
-                await sudoSetWeightsSetRateLimit(api, ROOT_NETUID, 0);
 
                 // Add stake to ROOT subnet for the staker
                 const rootStakeAmount = tao(100);
@@ -297,20 +300,21 @@ describeSuite({
                 const rootStakeBefore = await getStake(api, owner1HotkeyAddress, stakerColdkeyAddress, ROOT_NETUID);
                 log(`Root stake before: ${rootStakeBefore}`);
 
-                // Route the validator's basket into subnet 1 so dividends are deposited.
-                await setRootWeights(api, owner1Hotkey, [netuid1], [65535]);
-                log("Set root weights: 100% to netuid1");
-
                 // Add stake to both dynamic subnets (owner stake to enable emissions flow)
                 const subnetStakeAmount = tao(50);
                 await addStake(api, owner1Coldkey, owner1HotkeyAddress, netuid1, subnetStakeAmount);
                 await addStake(api, owner2Coldkey, owner2HotkeyAddress, netuid2, subnetStakeAmount);
                 log(`Added ${subnetStakeAmount} owner stake to subnets ${netuid1} and ${netuid2}`);
 
+                await startCall(api, netuid1, owner1Coldkey);
+                await startCall(api, netuid2, owner2Coldkey);
+
                 // Wait for blocks
                 const blocksToWait = 25;
                 log(`Waiting for ${blocksToWait} blocks for emissions to accumulate...`);
                 await waitForBlocks(api, blocksToWait);
+
+                await settleBasketDividends(api, owner1HotkeyAddress, [netuid1, netuid2]);
 
                 // Debug: Check moving prices
                 const movingPrice1 = await getSubnetMovingPrice(api, netuid1);
@@ -328,6 +332,8 @@ describeSuite({
                 const basketRate = await getBasketRate(api, owner1HotkeyAddress);
                 const basketShares = await getBasketShares(api, owner1HotkeyAddress);
                 log(`BasketRate: ${basketRate}, BasketShares: ${basketShares}`);
+                expect(basketRate, "Dividends must accrue before claiming").toBeGreaterThan(0n);
+                expect(basketShares, "The basket must have shares to redeem").toBeGreaterThan(0n);
 
                 // Call claim_root - the fund is redeemed to TAO and added to ROOT stake
                 await claimRoot(api, stakerColdkey);

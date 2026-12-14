@@ -17,8 +17,11 @@ use pallet_drand::Call as DrandCall;
 use pallet_ethereum::Call as EthereumCall;
 use pallet_evm::Call as EvmCall;
 use pallet_grandpa::Call as GrandpaCall;
+use pallet_hashed_accounts::Call as HashedAccountsCall;
+use pallet_lending::Call as LendingCall;
 use pallet_limit_orders::Call as LimitOrdersCall;
 use pallet_multisig::Call as MultisigCall;
+use pallet_pq_keys::Call as PqKeysCall;
 use pallet_preimage::Call as PreimageCall;
 use pallet_safe_mode::Call as SafeModeCall;
 use pallet_scheduler::Call as SchedulerCall;
@@ -82,6 +85,38 @@ call_filter_group!(
     [RuntimeCall::Ethereum(EthereumCall::transact),]
 );
 
+// Registration reserves the sponsor's funds and requires a direct outer signer.
+// Keep it inventory-only; restricted proxy grants must not sponsor accounts.
+call_filter_group!(
+    HashedAccountsCalls,
+    [
+        RuntimeCall::HashedAccounts(HashedAccountsCall::register),
+        RuntimeCall::HashedAccounts(HashedAccountsCall::register_derived),
+        RuntimeCall::HashedAccounts(HashedAccountsCall::register_derived_sponsored),
+    ]
+);
+
+call_filter_group!(
+    HashedAccountChecks,
+    [
+        RuntimeCall::HashedAccounts(HashedAccountsCall::check_registration_deposit),
+        RuntimeCall::HashedAccounts(HashedAccountsCall::check_registered),
+        RuntimeCall::HashedAccounts(HashedAccountsCall::check_derived),
+    ]
+);
+
+// These calls cannot create accounts or spend funds. batch_all retains the
+// proxy origin's filter for every child and rolls back on a rejected child.
+call_filter_group!(
+    RecipientGuardCalls,
+    [
+        RuntimeCall::HashedAccounts(HashedAccountsCall::check_registration_deposit),
+        RuntimeCall::HashedAccounts(HashedAccountsCall::check_registered),
+        RuntimeCall::HashedAccounts(HashedAccountsCall::check_derived),
+        RuntimeCall::Utility(UtilityCall::batch_all),
+    ]
+);
+
 call_filter_group!(
     EvmCalls,
     [
@@ -91,6 +126,9 @@ call_filter_group!(
         RuntimeCall::EVM(EvmCall::create2),
         RuntimeCall::EVM(EvmCall::set_whitelist),
         RuntimeCall::EVM(EvmCall::disable_whitelist),
+        // For an identical hotkey and migrated H160 account, the signed origin authorizes
+        // both roles. Restricted hotkey delegates must not inherit the H160's approval.
+        RuntimeCall::SubtensorModule(SubtensorCall::associate_pq_evm_key),
     ]
 );
 
@@ -155,17 +193,38 @@ call_filter_group!(
     ]
 );
 
+// Inherent and root-only shield configuration. Inert for any signed delegate.
 call_filter_group!(
-    MevShieldCalls,
+    MevShieldAdminCalls,
     [
         RuntimeCall::MevShield(MevShieldCall::announce_next_key),
-        RuntimeCall::MevShield(MevShieldCall::submit_encrypted),
-        RuntimeCall::MevShield(MevShieldCall::store_encrypted),
         RuntimeCall::MevShield(MevShieldCall::set_max_pending_extrinsics_number),
         RuntimeCall::MevShield(MevShieldCall::set_on_initialize_weight),
         RuntimeCall::MevShield(MevShieldCall::set_stored_extrinsic_lifetime),
         RuntimeCall::MevShield(MevShieldCall::set_max_extrinsic_weight),
     ]
+);
+
+// The encrypted-transaction carrier. Dispatched as the real it only emits an
+// event; the decrypted inner transaction is applied on its own, with its own
+// signature, fee and proxy check. Granted to every non-deprecated proxy type
+// that admits the recipient guards (see `mod.rs`), so that a delegate can carry
+// its shielded `Proxy::proxy` through `Proxy::proxy(real, submit_encrypted)`
+// and the real's `RealPaysFee` opt-in covers the carrier fee as well.
+call_filter_group!(
+    MevShieldSubmitCalls,
+    [RuntimeCall::MevShield(MevShieldCall::submit_encrypted)]
+);
+
+/// Every shield call except `store_encrypted`.
+pub(super) type MevShieldCalls = (MevShieldAdminCalls, MevShieldSubmitCalls);
+
+// Re-dispatches the decrypted inner call on a freshly built Signed origin
+// once a decryptor is wired. Keep it off every restricted proxy grant
+// (inventory-only, `Any` still reaches it).
+call_filter_group!(
+    MevShieldStoreEncryptedCalls,
+    [RuntimeCall::MevShield(MevShieldCall::store_encrypted)]
 );
 
 call_filter_group!(
@@ -175,6 +234,57 @@ call_filter_group!(
         RuntimeCall::LimitOrders(LimitOrdersCall::execute_batched_orders),
         RuntimeCall::LimitOrders(LimitOrdersCall::cancel_order),
         RuntimeCall::LimitOrders(LimitOrdersCall::set_pallet_status),
+        RuntimeCall::LimitOrders(LimitOrdersCall::prune_linked_output),
+    ]
+);
+
+// Operating lending positions. These move the principal's TAO into position custody, open
+// short exposure, or take the principal's stake as collateral and pay lifted TAO to its free
+// balance, so no restricted proxy grants them: only `Any` reaches them.
+call_filter_group!(
+    LendingCalls,
+    [
+        RuntimeCall::Lending(LendingCall::open_short),
+        RuntimeCall::Lending(LendingCall::close_short),
+        RuntimeCall::Lending(LendingCall::open_long),
+        RuntimeCall::Lending(LendingCall::close_long),
+        RuntimeCall::Lending(LendingCall::open_buy_long),
+        RuntimeCall::Lending(LendingCall::close_buy_long),
+    ]
+);
+
+// Lending's root calls. Inventory-only: every one needs `ensure_root`, and no restricted
+// proxy lists them.
+call_filter_group!(
+    LendingRootCalls,
+    [
+        RuntimeCall::Lending(LendingCall::set_is_shorting_enabled),
+        RuntimeCall::Lending(LendingCall::set_short_params),
+        RuntimeCall::Lending(LendingCall::set_lending_params),
+        RuntimeCall::Lending(LendingCall::set_is_longing_enabled),
+        RuntimeCall::Lending(LendingCall::set_long_params),
+        RuntimeCall::Lending(LendingCall::set_is_buy_longing_enabled),
+        RuntimeCall::Lending(LendingCall::set_short_funding),
+        RuntimeCall::Lending(LendingCall::set_short_yield_per_root_proportion),
+        RuntimeCall::Lending(LendingCall::set_long_yield_per_root_proportion),
+    ]
+);
+
+// An approval delegates future asset movement to a relayer, after the proxy
+// origin's filter is gone. Only full authority may create that permission.
+call_filter_group!(
+    LimitOrderApprovalCalls,
+    [RuntimeCall::LimitOrders(LimitOrdersCall::authorize_order),]
+);
+
+// These wrappers install permanent authority records and reserve the principal's
+// registration deposit. Restricted grants cannot acquire that spending power
+// merely because ordinary utility/proxy administration is allowed.
+call_filter_group!(
+    ProtectedAccountCreationCalls,
+    [
+        RuntimeCall::Utility(UtilityCall::as_protected_derivative),
+        RuntimeCall::Proxy(ProxyCall::create_protected_pure),
     ]
 );
 
@@ -183,6 +293,7 @@ call_filter_group!(
     [
         RuntimeCall::Utility(UtilityCall::batch),
         RuntimeCall::Utility(UtilityCall::as_derivative),
+        RuntimeCall::Utility(UtilityCall::as_safe_derivative),
         RuntimeCall::Utility(UtilityCall::batch_all),
         RuntimeCall::Utility(UtilityCall::dispatch_as),
         RuntimeCall::Utility(UtilityCall::force_batch),
@@ -211,6 +322,11 @@ call_filter_group!(
         RuntimeCall::Multisig(MultisigCall::approve_as_multi),
         RuntimeCall::Multisig(MultisigCall::cancel_as_multi),
         RuntimeCall::Multisig(MultisigCall::poke_deposit),
+        RuntimeCall::Multisig(MultisigCall::as_multi_threshold_1_safe),
+        RuntimeCall::Multisig(MultisigCall::as_multi_safe),
+        RuntimeCall::Multisig(MultisigCall::approve_as_multi_safe),
+        RuntimeCall::Multisig(MultisigCall::cancel_as_multi_safe),
+        RuntimeCall::Multisig(MultisigCall::poke_deposit_safe),
     ]
 );
 
@@ -241,8 +357,11 @@ call_filter_group!(
     ]
 );
 
+// Proxy calls broad restricted grants may execute. `announce` is deliberately inventory-only:
+// the proxy pallet rejects it for every non-Any proxy because a hash cannot prove the deferred
+// payload satisfies the current origin filter.
 call_filter_group!(
-    ProxyCalls,
+    RestrictedProxyCalls,
     [
         RuntimeCall::Proxy(ProxyCall::proxy),
         RuntimeCall::Proxy(ProxyCall::add_proxy),
@@ -250,7 +369,8 @@ call_filter_group!(
         RuntimeCall::Proxy(ProxyCall::remove_proxies),
         RuntimeCall::Proxy(ProxyCall::create_pure),
         RuntimeCall::Proxy(ProxyCall::kill_pure),
-        RuntimeCall::Proxy(ProxyCall::announce),
+        RuntimeCall::Proxy(ProxyCall::create_safe_pure),
+        RuntimeCall::Proxy(ProxyCall::kill_safe_pure),
         RuntimeCall::Proxy(ProxyCall::remove_announcement),
         RuntimeCall::Proxy(ProxyCall::reject_announcement),
         RuntimeCall::Proxy(ProxyCall::proxy_announced),
@@ -260,20 +380,36 @@ call_filter_group!(
 );
 
 call_filter_group!(
-    CommitmentsCalls,
-    [
-        RuntimeCall::Commitments(CommitmentsCall::set_commitment),
-        RuntimeCall::Commitments(CommitmentsCall::set_max_space),
-    ]
+    ProxyAnnouncementCalls,
+    [RuntimeCall::Proxy(ProxyCall::announce),]
 );
 
-// Ordinary balance transfers — moving your own free balance.
+/// Complete proxy-pallet inventory for deny proofs and metadata coverage.
+#[cfg(test)]
+pub(super) type ProxyCalls = (RestrictedProxyCalls, ProxyAnnouncementCalls);
+
+// A neuron publishing its own commitment. Deposit-free on this runtime
+// (`CommitmentInitialDeposit` / `CommitmentFieldDeposit` are zero), so it
+// neither moves nor locks value; granted to `Validate`.
+call_filter_group!(
+    CommitmentCalls,
+    [RuntimeCall::Commitments(CommitmentsCall::set_commitment),]
+);
+
+// Root-only commitment admin (inert on a proxy's signed origin).
+call_filter_group!(
+    CommitmentsAdminCalls,
+    [RuntimeCall::Commitments(CommitmentsCall::set_max_space),]
+);
+
+// Ordinary balance transfers, including funding an EVM address without executing code.
 call_filter_group!(
     BalanceTransferCalls,
     [
         RuntimeCall::Balances(BalancesCall::transfer_keep_alive),
         RuntimeCall::Balances(BalancesCall::transfer_allow_death),
         RuntimeCall::Balances(BalancesCall::transfer_all),
+        RuntimeCall::EVM(EvmCall::deposit),
     ]
 );
 
@@ -303,6 +439,7 @@ call_filter_group!(
         RuntimeCall::SubtensorModule(SubtensorCall::unstake_all),
         RuntimeCall::SubtensorModule(SubtensorCall::unstake_all_alpha),
         RuntimeCall::SubtensorModule(SubtensorCall::move_stake),
+        RuntimeCall::SubtensorModule(SubtensorCall::move_stake_limit),
         RuntimeCall::SubtensorModule(SubtensorCall::swap_stake),
         RuntimeCall::SubtensorModule(SubtensorCall::swap_stake_limit),
         RuntimeCall::SubtensorModule(SubtensorCall::stake_into_basket),
@@ -323,16 +460,18 @@ call_filter_group!(
 // Permissionless proof-of-work registration (costs no TAO).
 call_filter_group!(
     PowRegistrationCalls,
-    [
-        RuntimeCall::SubtensorModule(SubtensorCall::register),
-        RuntimeCall::SubtensorModule(SubtensorCall::register_limit),
-    ]
+    [RuntimeCall::SubtensorModule(SubtensorCall::pow_register),]
 );
 
 // Registration paid by burning TAO (spends value, unlike POW registration).
 call_filter_group!(
     BurnedRegistrationCalls,
-    [RuntimeCall::SubtensorModule(SubtensorCall::burned_register),]
+    [
+        // These legacy calls now use burn registration despite their old names.
+        RuntimeCall::SubtensorModule(SubtensorCall::register),
+        RuntimeCall::SubtensorModule(SubtensorCall::register_limit),
+        RuntimeCall::SubtensorModule(SubtensorCall::burned_register),
+    ]
 );
 
 // Registration into the root subnet.
@@ -382,10 +521,35 @@ call_filter_group!(
         RuntimeCall::SubtensorModule(SubtensorCall::schedule_swap_coldkey),
         RuntimeCall::SubtensorModule(SubtensorCall::swap_coldkey),
         RuntimeCall::SubtensorModule(SubtensorCall::announce_coldkey_swap),
+        RuntimeCall::SubtensorModule(SubtensorCall::announce_coldkey_swap_v2),
         RuntimeCall::SubtensorModule(SubtensorCall::swap_coldkey_announced),
         RuntimeCall::SubtensorModule(SubtensorCall::clear_coldkey_swap_announcement),
         RuntimeCall::SubtensorModule(SubtensorCall::dispute_coldkey_swap),
         RuntimeCall::SubtensorModule(SubtensorCall::reset_coldkey_swap),
+        RuntimeCall::SubtensorModule(SubtensorCall::reset_coldkey_swap_keep_locked),
+        // Permanent PQ identity binding changes the account's signing authority,
+        // so it belongs to the same account-takeover surface as coldkey swaps.
+        RuntimeCall::PqKeys(PqKeysCall::bind_with_ec_signature),
+        RuntimeCall::PqKeys(PqKeysCall::migrate_with_proof),
+        RuntimeCall::PqKeys(PqKeysCall::migrate_with_seed_proof),
+        RuntimeCall::PqKeys(PqKeysCall::migrate_h160_with_proof),
+        RuntimeCall::PqKeys(PqKeysCall::bind_h160_with_ec_signature),
+        RuntimeCall::PqKeys(PqKeysCall::migrate_with_commitment),
+        RuntimeCall::PqKeys(PqKeysCall::migrate_with_seed_commitment),
+        RuntimeCall::PqKeys(PqKeysCall::migrate_h160_with_commitment),
+        RuntimeCall::PqKeys(PqKeysCall::bind_with_commitment),
+        RuntimeCall::PqKeys(PqKeysCall::bind_h160_with_commitment),
+        RuntimeCall::PqKeys(PqKeysCall::evm_call),
+        RuntimeCall::PqKeys(PqKeysCall::evm_create),
+        RuntimeCall::PqKeys(PqKeysCall::evm_create2),
+        RuntimeCall::PqKeys(PqKeysCall::set_ec_frozen),
+        RuntimeCall::PqKeys(PqKeysCall::governance_recover),
+        RuntimeCall::PqKeys(PqKeysCall::bind_sudo_pq_key),
+        // Destination-authorized release of an announce reservation — same
+        // coldkey-swap surface as the rest of this group.
+        RuntimeCall::SubtensorModule(
+            SubtensorCall::release_own_coldkey_swap_destination_reservation
+        ),
     ]
 );
 
@@ -416,6 +580,57 @@ call_filter_group!(
     ]
 );
 
+// Rebalancing a validator's own beta basket. Kept out of `StakeManagementCalls`
+// so a trader multisig can be granted this alone via `ProxyType::BasketTrading`.
+call_filter_group!(
+    BasketTradingCalls,
+    [
+        RuntimeCall::SubtensorModule(SubtensorCall::swap_basket),
+        RuntimeCall::SubtensorModule(SubtensorCall::swap_basket_many),
+    ]
+);
+
+// Spending gamma deposits; only `Any` grants it.
+call_filter_group!(
+    GammaSpendCalls,
+    [RuntimeCall::SubtensorModule(SubtensorCall::spend_gamma),]
+);
+
+// Crediting gamma to a deposit at any hotkey, which hands its use to that hotkey, or taking it
+// out of one; granted only to proxies that may transfer.
+call_filter_group!(
+    GammaCreditCalls,
+    [
+        RuntimeCall::SubtensorModule(SubtensorCall::mint_gamma),
+        RuntimeCall::SubtensorModule(SubtensorCall::mint_gamma_with_stake),
+        RuntimeCall::SubtensorModule(SubtensorCall::move_gamma),
+        RuntimeCall::SubtensorModule(SubtensorCall::deposit_gamma),
+        RuntimeCall::SubtensorModule(SubtensorCall::withdraw_gamma),
+    ]
+);
+
+// Sending gamma to another coldkey — the gamma analogue of a transfer.
+call_filter_group!(
+    GammaTransferCalls,
+    [RuntimeCall::SubtensorModule(SubtensorCall::transfer_gamma),]
+);
+
+// Weakening or removing the daily limit on what a gamma deposit's hotkey may
+// spend. Kept apart so `NonTransfer` cannot lift it.
+call_filter_group!(
+    GammaDepositAuthorityCalls,
+    [RuntimeCall::SubtensorModule(
+        SubtensorCall::set_gamma_deposit_daily_spend_cap
+    ),]
+);
+
+// Listing the service hotkeys spend gamma at; granted to proxies that may transfer, and to a
+// lease's beneficiary for the subnet's own service.
+call_filter_group!(
+    ServiceCalls,
+    [RuntimeCall::SubtensorModule(SubtensorCall::set_service),]
+);
+
 // A subnet's public identity and token symbol.
 call_filter_group!(
     SubnetIdentityCalls,
@@ -431,15 +646,45 @@ call_filter_group!(
     [RuntimeCall::SubtensorModule(SubtensorCall::start_call),]
 );
 
-// Residual pallet-subtensor calls that no proxy needs to grant on their own:
-// weights, serving, delegate-take, alpha lock/burn/preferences, network
-// registration, childkey admin, account association, tempo control, voting
-// power, root-claim admin, and lease teardown.
+// Stake conviction-lock lifecycle. Kept separate from general stake management
+// so it can be delegated through the least-privilege `Lock` proxy type.
 call_filter_group!(
-    SubtensorCommonCalls,
+    LockCalls,
+    [
+        RuntimeCall::SubtensorModule(SubtensorCall::lock_stake),
+        RuntimeCall::SubtensorModule(SubtensorCall::move_lock),
+        RuntimeCall::SubtensorModule(SubtensorCall::set_perpetual_lock),
+    ]
+);
+
+// pallet-subtensor calls that spend or destroy the signer's TAO or alpha
+// without being a transfer or a stake-position change: burning stake in,
+// recycling/burning alpha, paying a network lock cost, and closing gamma
+// deposits.
+// Granted to the broad value-capable proxies, never to `NonFungible`.
+call_filter_group!(
+    SubtensorValueCalls,
+    [
+        RuntimeCall::SubtensorModule(SubtensorCall::add_stake_burn),
+        RuntimeCall::SubtensorModule(SubtensorCall::recycle_alpha),
+        RuntimeCall::SubtensorModule(SubtensorCall::burn_alpha),
+        RuntimeCall::SubtensorModule(SubtensorCall::register_network),
+        RuntimeCall::SubtensorModule(SubtensorCall::register_network_with_identity),
+        RuntimeCall::SubtensorModule(SubtensorCall::register_leased_network),
+        RuntimeCall::SubtensorModule(SubtensorCall::close_gamma_deposit),
+        // Coldkey-paid channel commitments spend TAO and must never use the free
+        // hotkey commitment proxy permission.
+        RuntimeCall::Commitments(CommitmentsCall::set_commitment_to),
+    ]
+);
+
+// Submitting weights from a validator hotkey: plain, commit-reveal, timelocked,
+// CRv3, per-mechanism and batched variants. Hotkey-signed; nothing here moves,
+// locks or destroys value. The whole group is `ProxyType::Weights`.
+call_filter_group!(
+    WeightCalls,
     [
         RuntimeCall::SubtensorModule(SubtensorCall::set_weights),
-        RuntimeCall::SubtensorModule(SubtensorCall::set_root_weights),
         RuntimeCall::SubtensorModule(SubtensorCall::set_mechanism_weights),
         RuntimeCall::SubtensorModule(SubtensorCall::batch_set_weights),
         RuntimeCall::SubtensorModule(SubtensorCall::commit_weights),
@@ -451,24 +696,52 @@ call_filter_group!(
         RuntimeCall::SubtensorModule(SubtensorCall::reveal_weights),
         RuntimeCall::SubtensorModule(SubtensorCall::reveal_mechanism_weights),
         RuntimeCall::SubtensorModule(SubtensorCall::batch_reveal_weights),
-        RuntimeCall::SubtensorModule(SubtensorCall::add_stake_burn),
-        RuntimeCall::SubtensorModule(SubtensorCall::lock_stake),
-        RuntimeCall::SubtensorModule(SubtensorCall::move_lock),
-        RuntimeCall::SubtensorModule(SubtensorCall::set_perpetual_lock),
-        RuntimeCall::SubtensorModule(SubtensorCall::set_reject_locked_alpha),
-        RuntimeCall::SubtensorModule(SubtensorCall::recycle_alpha),
-        RuntimeCall::SubtensorModule(SubtensorCall::burn_alpha),
-        RuntimeCall::SubtensorModule(SubtensorCall::register_network),
-        RuntimeCall::SubtensorModule(SubtensorCall::register_network_with_identity),
-        RuntimeCall::SubtensorModule(SubtensorCall::register_leased_network),
-        RuntimeCall::SubtensorModule(SubtensorCall::decrease_take),
-        RuntimeCall::SubtensorModule(SubtensorCall::increase_take),
+        RuntimeCall::SubtensorModule(SubtensorCall::set_mechanism_weights_for),
+        RuntimeCall::SubtensorModule(SubtensorCall::commit_mechanism_weights_for),
+        RuntimeCall::SubtensorModule(SubtensorCall::reveal_mechanism_weights_for),
+        RuntimeCall::SubtensorModule(SubtensorCall::commit_timelocked_mechanism_weights_for),
+    ]
+);
+
+// A neuron's network presence: axon / prometheus endpoints and the EVM key it
+// answers for. Hotkey-signed, no value. These re-point where a subnet reaches
+// (and may pay) the neuron, so they stay out of `Weights` and belong to
+// `Validate` only.
+call_filter_group!(
+    NeuronServingCalls,
+    [
         RuntimeCall::SubtensorModule(SubtensorCall::serve_axon),
         RuntimeCall::SubtensorModule(SubtensorCall::serve_axon_tls),
         RuntimeCall::SubtensorModule(SubtensorCall::serve_prometheus),
+        RuntimeCall::SubtensorModule(SubtensorCall::associate_evm_key),
+    ]
+);
+
+// Mechanism weight delegation grants a persistent independent weight-setting
+// authority that survives proxy revocation and bypasses `Proxy::add_proxy`'s
+// superset and delay checks. Keep it inventory-only (`ProxyType::Any` and direct
+// hotkey signing only).
+call_filter_group!(
+    MechWeightDelegateCalls,
+    [RuntimeCall::SubtensorModule(
+        SubtensorCall::set_mech_weight_delegate
+    ),]
+);
+
+// Residual pallet-subtensor calls that no proxy needs to grant on their own:
+// delegate-take, alpha preferences, childkey admin, account association,
+// tempo control, voting power, root-claim admin, and lease teardown.
+// `terminate_lease` stays here for proxy compatibility. It moves lease funds,
+// so the EC freeze blocks it explicitly.
+call_filter_group!(
+    SubtensorCommonCalls,
+    [
+        RuntimeCall::SubtensorModule(SubtensorCall::set_reject_locked_alpha),
+        RuntimeCall::SubtensorModule(SubtensorCall::set_reject_staking_hotkey_growth),
+        RuntimeCall::SubtensorModule(SubtensorCall::decrease_take),
+        RuntimeCall::SubtensorModule(SubtensorCall::increase_take),
         RuntimeCall::SubtensorModule(SubtensorCall::set_identity),
         RuntimeCall::SubtensorModule(SubtensorCall::try_associate_hotkey),
-        RuntimeCall::SubtensorModule(SubtensorCall::associate_evm_key),
         RuntimeCall::SubtensorModule(SubtensorCall::set_coldkey_auto_stake_hotkey),
         RuntimeCall::SubtensorModule(SubtensorCall::set_pending_childkey_cooldown),
         RuntimeCall::SubtensorModule(SubtensorCall::set_auto_parent_delegation_enabled),
@@ -494,6 +767,9 @@ call_filter_group!(
         RuntimeCall::SubtensorModule(SubtensorCall::set_activity_cutoff_factor),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_serving_rate_limit),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_max_difficulty),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_network_pow_registration_allowed),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_difficulty),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_min_difficulty),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_weights_version_key),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_adjustment_alpha),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_immunity_period),
@@ -510,6 +786,7 @@ call_filter_group!(
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_commit_reveal_weights_enabled),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_liquid_alpha_enabled),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_alpha_values),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_liquid_alpha_consensus_mode),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_commit_reveal_weights_interval),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_toggle_transfer),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_recycle_or_burn),
@@ -518,8 +795,13 @@ call_filter_group!(
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_bonds_reset_enabled),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_owner_immune_neuron_limit),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_mechanism_count),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_epoch_consensus),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_mechanism_emission_split),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_subnet_emission_weights),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_subnet_emission_weights_v2),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_subnet_emission_weights_rate_limit),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_trim_to_max_allowed_uids),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_trim_null_uids_batch),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_max_allowed_uids),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_burn_half_life),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_burn_increase_mult),
@@ -527,6 +809,12 @@ call_filter_group!(
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_owner_cut_auto_lock_enabled),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_collateral_lock_share),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_collateral_drain_ratio),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_subnet_gamma_enabled),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_commit_burn_enabled),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_commit_burn_min),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_commit_burn_max),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_commit_burn_half_life),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_commit_burn_increase_mult),
     ]
 );
 
@@ -538,17 +826,23 @@ call_filter_group!(
     RootConfigCalls,
     [
         RuntimeCall::AdminUtils(AdminUtilsCall::swap_authorities),
+        RuntimeCall::AdminUtils(AdminUtilsCall::swap_legacy_authorities),
         RuntimeCall::AdminUtils(AdminUtilsCall::schedule_grandpa_change),
+        RuntimeCall::AdminUtils(AdminUtilsCall::schedule_legacy_grandpa_change),
+        RuntimeCall::AdminUtils(AdminUtilsCall::register_pq_authority),
+        RuntimeCall::AdminUtils(AdminUtilsCall::activate_pq_consensus),
+        RuntimeCall::AdminUtils(AdminUtilsCall::cancel_pq_consensus_activation),
+        RuntimeCall::AdminUtils(AdminUtilsCall::force_activate_pq_consensus),
+        RuntimeCall::AdminUtils(AdminUtilsCall::clear_pq_authority_registrations),
+        RuntimeCall::AdminUtils(AdminUtilsCall::remove_pq_authority),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_default_take),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_tx_rate_limit),
-        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_min_difficulty),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_weights_set_rate_limit),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_max_timelocked_commits_per_hotkey),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_adjustment_interval),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_kappa),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_network_registration_allowed),
-        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_network_pow_registration_allowed),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_target_registrations_per_interval),
-        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_difficulty),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_max_allowed_validators),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_max_registrations_per_block),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_subnet_owner_cut),
@@ -588,15 +882,40 @@ call_filter_group!(
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_coldkey_swap_reannouncement_delay),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_subnet_emission_enabled),
         RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_max_epochs_per_block),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_basket_concentration_cap),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_basket_trading_enabled),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_hashed_accounts_enabled),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_hashed_account_registration_deposit),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_basket_trading_frozen),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_basket_daily_turnover_cap),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_basket_liquidity_cap),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_basket_min_trade_tao),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_basket_trade_max_slippage_bps),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_basket_trade_price_reference),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_basket_trade_refill_blocks),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_basket_claim_dust),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_tao_usd_price_oracle),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_gamma_enabled),
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_subnet_gamma_emission_whitelisted),
     ]
 );
 
-// Rotating a subnet's owner key — an ownership-takeover vector, deliberately
-// kept out of the Owner proxy.
+// Rotating a subnet owner key or releasing a hotkey changes who can control it.
+// Only an unrestricted proxy may exercise those powers.
 call_filter_group!(
     OwnerKeyCalls,
-    [RuntimeCall::AdminUtils(
-        AdminUtilsCall::sudo_set_sn_owner_hotkey
+    [
+        RuntimeCall::AdminUtils(AdminUtilsCall::sudo_set_sn_owner_hotkey),
+        RuntimeCall::SubtensorModule(SubtensorCall::disassociate_hotkey),
+    ]
+);
+
+// The oracle's TAO/USD price feed, which every gamma mint reads. Kept off every
+// restricted proxy grant, as for Sudo (inventory-only, `Any` still reaches it).
+call_filter_group!(
+    TaoUsdPriceFeedCalls,
+    [RuntimeCall::SubtensorModule(
+        SubtensorCall::feed_tao_usd_price
     ),]
 );
 
@@ -629,37 +948,52 @@ call_filter_group!(SudoSetCodeCalls, [
         where nested(call) == RuntimeCall::System(SystemCall::set_code),
 ]);
 
+// Permanent PQ identity binding calls are denied for every proxy type
+// (including `ProxyType::Any`). Shared by both `proxy_type_filter` and
+// `proxy_filter_mode` so runtime API metadata stays in lockstep.
+call_filter_group!(
+    ProxyDeniedPqBindCalls,
+    [
+        RuntimeCall::PqKeys(PqKeysCall::bind_with_ec_signature),
+        RuntimeCall::PqKeys(PqKeysCall::bind_with_commitment),
+        RuntimeCall::PqKeys(PqKeysCall::bind_h160_with_ec_signature),
+        RuntimeCall::PqKeys(PqKeysCall::bind_h160_with_commitment),
+        RuntimeCall::PqKeys(PqKeysCall::bind_sudo_pq_key),
+    ]
+);
+
 // Full inventory of every runtime call, used only by the coverage test that
 // checks it against `RuntimeCall` metadata. Nested in three blocks so the
 // flattened tuple stays within the `CallFilterMetadata` tuple-impl arity;
 // `call_infos()` recurses regardless.
 // Infrastructure pallets granted wholesale to the broad proxies, excluding
-// `SudoCalls` (which `NonCritical` denies). Shared by the proxy policy in
-// `mod.rs` and by the `WholesalePalletCalls` inventory below so the list lives
-// in one place.
+// sudo, pallets that can move value indirectly, and wrapper pallets that
+// re-dispatch a caller-supplied inner call on a freshly built origin
+// (`MultisigCalls`: `as_multi_threshold_1` drops the proxy filter;
+// `MevShieldStoreEncryptedCalls`: decrypt-and-dispatch drops the filter).
+// Deferred approvals and protected-account creation also stay inventory-only:
+// they grant future spending or permanently reserve registration deposits.
+// Shared by the proxy policy in `mod.rs` and by the `WholesalePalletCalls`
+// inventory below so the list lives in one place.
 pub(super) type InfraCommonCalls = (
     SystemCalls,
     TimestampCalls,
     GrandpaCalls,
     UtilityCalls,
-    MultisigCalls,
     PreimageCalls,
     SchedulerCalls,
-    ProxyCalls,
-    CommitmentsCalls,
+    RestrictedProxyCalls,
+    CommitmentCalls,
+    CommitmentsAdminCalls,
     SafeModeCalls,
     EthereumCalls,
-    EvmCalls,
     BaseFeeCalls,
     DrandCalls,
-    CrowdloanCalls,
     SwapCalls,
-    ContractsCalls,
     MevShieldCalls,
     LimitOrdersCalls,
 );
 
-#[cfg(test)]
 pub(super) type AllCalls = (
     WholesalePalletCalls,
     SubtensorSplitCalls,
@@ -667,11 +1001,24 @@ pub(super) type AllCalls = (
 );
 
 // Pallets every granting proxy grants in full.
-#[cfg(test)]
-type WholesalePalletCalls = (InfraCommonCalls, SudoCalls);
+type WholesalePalletCalls = (
+    InfraCommonCalls,
+    ProxyAnnouncementCalls,
+    HashedAccountsCalls,
+    HashedAccountChecks,
+    SudoCalls,
+    MultisigCalls,
+    MevShieldStoreEncryptedCalls,
+    LimitOrderApprovalCalls,
+    ProtectedAccountCreationCalls,
+    EvmCalls,
+    CrowdloanCalls,
+    ContractsCalls,
+    LendingCalls,
+    LendingRootCalls,
+);
 
 // Balances + pallet-subtensor, split by proxy membership.
-#[cfg(test)]
 type SubtensorSplitCalls = (
     BalanceTransferCalls,
     BalanceMaintenanceCalls,
@@ -686,13 +1033,24 @@ type SubtensorSplitCalls = (
     CriticalNetworkCalls,
     ChildKeyCalls,
     RootClaimCalls,
+    BasketTradingCalls,
+    GammaSpendCalls,
+    GammaCreditCalls,
+    GammaTransferCalls,
+    GammaDepositAuthorityCalls,
+    ServiceCalls,
     SubnetIdentityCalls,
     SubnetActivationCalls,
+    LockCalls,
+    SubtensorValueCalls,
+    WeightCalls,
+    NeuronServingCalls,
+    MechWeightDelegateCalls,
     SubtensorCommonCalls,
+    TaoUsdPriceFeedCalls,
 );
 
 // AdminUtils calls and deprecated owner-call shims, split for owner proxies.
-#[cfg(test)]
 type AdminUtilsSplitCalls = (SubnetManagementCalls, RootConfigCalls, OwnerKeyCalls);
 
 #[cfg(test)]

@@ -26,7 +26,7 @@ impl<T: Config> OrderSwapInterface<T::AccountId> for Pallet<T> {
                 Error::<T>::AmountTooLow
             );
             ensure!(
-                Self::can_remove_balance_from_coldkey_account(coldkey, tao_amount),
+                tao_amount <= Self::get_keep_alive_balance(coldkey),
                 Error::<T>::NotEnoughBalanceToStake
             );
         }
@@ -92,6 +92,7 @@ impl<T: Config> OrderSwapInterface<T::AccountId> for Pallet<T> {
             alpha_amount,
             amm_limit,
             false,
+            true,
         )?;
         Ok(tao_out)
     }
@@ -102,6 +103,22 @@ impl<T: Config> OrderSwapInterface<T::AccountId> for Pallet<T> {
 
     fn transfer_tao(from: &T::AccountId, to: &T::AccountId, amount: TaoBalance) -> DispatchResult {
         Pallet::<T>::transfer_tao(from, to, amount)
+    }
+
+    fn transfer_tao_keep_alive(
+        from: &T::AccountId,
+        to: &T::AccountId,
+        amount: TaoBalance,
+    ) -> DispatchResult {
+        Pallet::<T>::transfer_tao_keep_alive(from, to, amount)
+    }
+
+    fn expendable_tao_balance(who: &T::AccountId) -> TaoBalance {
+        Pallet::<T>::get_coldkey_balance(who)
+    }
+
+    fn keep_alive_tao_balance(who: &T::AccountId) -> TaoBalance {
+        Pallet::<T>::get_keep_alive_balance(who)
     }
 
     #[transactional]
@@ -144,20 +161,19 @@ impl<T: Config> OrderSwapInterface<T::AccountId> for Pallet<T> {
         let available =
             Self::get_stake_for_hotkey_and_coldkey_on_subnet(from_hotkey, from_coldkey, netuid);
         ensure!(available >= amount, Error::<T>::NotEnoughStakeToWithdraw);
-        Self::decrease_stake_for_hotkey_and_coldkey_on_subnet(
+        let removed = Self::decrease_stake_for_hotkey_and_coldkey_on_subnet(
             from_hotkey,
             from_coldkey,
             netuid,
             amount,
         );
+        ensure!(removed == amount, Error::<T>::NotEnoughStakeToWithdraw);
         Self::increase_stake_for_hotkey_and_coldkey_on_subnet(
-            to_hotkey, to_coldkey, netuid, amount,
+            to_hotkey, to_coldkey, netuid, removed,
         );
-        LastColdkeyHotkeyStakeBlock::<T>::insert(
-            to_coldkey,
-            to_hotkey,
-            Self::get_current_block_as_u64(),
-        );
+        if netuid.is_root() {
+            Self::touch_root_stake_age(to_coldkey, to_hotkey);
+        }
         Ok(())
     }
 

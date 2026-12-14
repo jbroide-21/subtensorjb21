@@ -119,6 +119,19 @@ pub mod crypto {
     };
     app_crypto!(sr25519, KEY_TYPE);
 
+    /// Adapter for runtimes whose general transaction signature is not `MultiSignature`.
+    /// The wrapped public key and signature are the same drand sr25519 types as `TestAuthId`.
+    pub struct RuntimeAuthId;
+
+    impl
+        frame_system::offchain::AppCrypto<MultiSigner, subtensor_runtime_common::SubtensorSignature>
+        for RuntimeAuthId
+    {
+        type RuntimeAppPublic = Public;
+        type GenericSignature = sp_core::sr25519::Signature;
+        type GenericPublic = sp_core::sr25519::Public;
+    }
+
     pub struct TestAuthId;
 
     // implemented for runtime
@@ -298,20 +311,11 @@ pub mod pallet {
         /// here we make sure that some particular calls (the ones produced by offchain worker)
         /// are being whitelisted and marked as valid.
         fn validate_unsigned(_source: TransactionSource, call: &Self::Call) -> TransactionValidity {
+            // Only `write_pulse` is produced by the offchain worker. `set_beacon_config`
+            // is root-only, so an unsigned copy can never dispatch; admitting it here
+            // would let anyone fill the pool and blocks with fee-less, high-priority
+            // transactions that always fail.
             match call {
-                Call::set_beacon_config {
-                    config_payload: payload,
-                    signature,
-                } => {
-                    let signature = signature.as_ref().ok_or(InvalidTransaction::BadSigner)?;
-                    Self::validate_signature_and_parameters(
-                        payload,
-                        signature,
-                        &payload.block_number,
-                        &payload.public,
-                        None,
-                    )
-                }
                 Call::write_pulse {
                     pulses_payload: payload,
                     signature,
@@ -448,6 +452,13 @@ pub mod pallet {
             Self::deposit_event(Event::SetOldestStoredRound(oldest_round));
             Ok(())
         }
+    }
+}
+
+impl<T: Config> Pallet<T> {
+    /// Return the block at which the next unsigned pulse submission is accepted.
+    pub fn next_unsigned_at() -> BlockNumberFor<T> {
+        NextUnsignedAt::<T>::get()
     }
 }
 

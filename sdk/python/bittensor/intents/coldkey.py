@@ -1,87 +1,108 @@
-"""Coldkey swap: migrate everything a coldkey owns to a new coldkey.
+"""Coldkey swap: migrate everything a coldkey owns to a new coldkey in one call.
 
-The safe, non-deprecated flow is two steps:
-
-  1. ``announce_coldkey_swap`` publishes only the BlakeTwo256 hash of the new
-     coldkey — committing to it without revealing it — and records the block at
-     which the swap becomes executable (now + the chain's announcement delay).
-  2. after that delay, ``swap_coldkey_announced`` reveals the new coldkey and
-     performs the swap.
-
-An announcement can be cleared before execution, and a coldkey holder can
-dispute a swap they did not initiate (freezing it for governance to resolve) —
-the recovery path if a coldkey is compromised. The older one-shot
-``schedule_swap_coldkey`` and the root-only ``swap_coldkey`` / ``reset_coldkey_swap``
-stay raw-only on purpose.
+New announcements are closed. A swap announced earlier is still finished with
+``swap_coldkey_announced``, and can be cleared or disputed; a V2 announcement's
+destination reservation can be released.
 """
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
-from hashlib import blake2b
-from typing import Any
+from typing import Any, Optional
 
 from .._generated import calls
+from ..balance import Balance
 from ..sp_core import ss58_decode
-from .base import Intent
+from ._money import UNBOUNDED, Spend
+from .base import Intent, IntentPreflight
 from .registry import register
-
-
-def coldkey_hash(ss58: str) -> str:
-    """BlakeTwo256 (0x-hex) of an account's public key, as ``announce_coldkey_swap`` expects."""
-    public_key = bytes(ss58_decode(ss58))
-    return "0x" + blake2b(public_key, digest_size=32).hexdigest()
 
 
 @register
 @dataclass
-class AnnounceColdkeySwap(Intent):
-    """Announce (commit to) a coldkey swap; executable after the chain's delay.
+class SwapColdkey(Intent):
+    """Swap this coldkey to a new coldkey, immediately.
 
-    Step one of the two-step coldkey migration: publishes only the BlakeTwo256
-    hash of ``new_coldkey_ss58`` — committing to the new key without revealing
-    it — and starts the chain's announcement delay. After the delay, run the
-    ``swap_coldkey_announced`` intent to move EVERYTHING this coldkey owns
-    (balance, stake, subnets) to the new key; check timing with the
-    ``coldkey_swap_announcement`` read. The first announcement charges the
-    key-swap cost (0.1 TAO, recycled); re-announcing after the chain's
-    reannouncement delay is free. While an announcement is pending, the chain
-    blocks every other signed extrinsic from this coldkey — only the
-    swap-related calls and shielded (encrypted) submission go through — so the
-    account is operationally locked for the full delay. Before announcing, be
-    certain you control the new coldkey and have its mnemonic backed up. A
-    pending announcement can be cancelled with
-    ``clear_coldkey_swap_announcement``, and the legitimate holder can freeze
-    an unauthorized one with ``dispute_coldkey_swap``.
+    Moves the signing coldkey's transferable TAO, stake, locks, subnet
+    ownership, and hotkeys to ``new_coldkey_ss58``, merging with any assets
+    the destination already holds. Reserved TAO, such as proxy deposits, and
+    proxy grants stay with the old coldkey. The destination must differ from the
+    signing coldkey, must not be a hotkey, must not hold active locks or keep a
+    different lock mode on a subnet where the signing coldkey holds a lock, and
+    the combined swap work must fit one call.
+    Only a completed swap is charged the key-swap cost (0.1 TAO, recycled).
+    Irreversible once included. Before swapping, be certain you control the
+    new coldkey and have its mnemonic backed up.
     """
 
-    op = "announce_coldkey_swap"
+    op = "swap_coldkey"
     signer = "coldkey"
-    wraps = (("SubtensorModule", "announce_coldkey_swap"),)
+    wraps = (("SubtensorModule", "swap_coldkey"),)
 
     new_coldkey_ss58: str = field(
-        metadata={
-            "help": "Coldkey that will take over everything this coldkey owns once the "
-            "swap executes; only its hash is published now."
-        }
+        metadata={"help": "Coldkey receiving everything this coldkey owns."}
+    )
+    hashed_descriptor: Optional[str] = field(
+        default=None,
+        metadata={"help": "Public descriptor hex for a remote hashed destination's registration."},
     )
 
     async def build(self, substrate, wallet: Any):
         return await substrate.compose(
-            calls.SubtensorModule.announce_coldkey_swap(
-                new_coldkey_hash=coldkey_hash(self.new_coldkey_ss58)
-            )
+            calls.SubtensorModule.swap_coldkey(destination_coldkey=self.new_coldkey_ss58)
         )
 
+    async def preflight(
+        self, substrate, dispatch_origin, fee_payer, *, call=None
+    ) -> IntentPreflight:
+        preview = await super().preflight(substrate, dispatch_origin, fee_payer, call=call)
+        block_hash = await substrate.block_hash()
+        account, cost = await asyncio.gather(
+            substrate.query("System", "Account", [self.new_coldkey_ss58], block_hash),
+            substrate.constant("SubtensorModule", "KeySwapCost", block_hash),
+        )
+        balance = (account or {}).get("data") or {}
+        facts = [
+            ("Key swap cost", f"{Balance.from_rao(int(cost))} recycled on success"),
+            ("Destination free TAO", str(Balance.from_rao(int(balance.get("free", 0))))),
+            ("Destination reserved TAO", str(Balance.from_rao(int(balance.get("reserved", 0))))),
+        ]
+        preview.facts.extend(facts)
+        preview.effects.extend(f"{key}: {value}" for key, value in facts)
+        payer = ss58_decode(fee_payer)
+        if payer != ss58_decode(dispatch_origin):
+            # A rejected proxy grant is charged the swap's full declared weight.
+            delegations, _deposit = await substrate.query(
+                "Proxy", "Proxies", [dispatch_origin], block_hash
+            ) or ([], 0)
+            grants = {
+                (str(d["proxy_type"]), int(d["delay"]))
+                for d in delegations
+                if ss58_decode(str(d["delegate"])) == payer
+            }
+            if grants and ("Any", 0) not in grants:
+                preview.blocks.append(
+                    "a proxied coldkey swap needs an Any proxy grant with delay 0"
+                )
+        return preview
+
     def summary(self) -> str:
-        return f"announce coldkey swap to {self.new_coldkey_ss58}"
+        return f"SWAP coldkey to {self.new_coldkey_ss58} (moves all ownership)"
+
+    def spend(self) -> Spend:
+        # The whole transferable balance leaves, so a spend cap blocks the swap.
+        return UNBOUNDED
 
     async def warnings(self, substrate, signer_address: str) -> list[str]:
         return [
-            "after the announcement delay, swap_coldkey_announced will move EVERYTHING "
-            "this coldkey owns (balance, stake, subnets) to the new coldkey",
+            "irreversible: balance, stake, and subnet ownership move to the new coldkey",
             "make sure you control the new coldkey and have its mnemonic backed up",
+            "if the destination already holds assets, the swap merges into it",
         ]
+
+    def affects_all_subnets(self) -> bool:
+        return True
 
 
 @register
@@ -89,10 +110,11 @@ class AnnounceColdkeySwap(Intent):
 class SwapColdkeyAnnounced(Intent):
     """Execute a previously announced coldkey swap (after the delay has passed).
 
-    Step two of the two-step migration: reveals the new coldkey and moves
-    everything the signing coldkey owns — balance, stake, and subnet ownership
-    — to it. Irreversible once included. The revealed key must hash to exactly
-    what ``announce_coldkey_swap`` committed to, and the call fails if the
+    Finishes a swap announced before announcements closed: confirms the new
+    coldkey and moves everything the signing coldkey owns — balance, stake, and subnet ownership
+    — to it (merging with any assets already on the destination). Irreversible
+    once included. The revealed key must hash to exactly what
+    the announcement committed to, and the call fails if the
     announcement delay has not elapsed, no announcement exists, or the swap
     is frozen by a dispute. After it succeeds, the old coldkey is empty; all
     future operations sign with the new coldkey.
@@ -117,6 +139,10 @@ class SwapColdkeyAnnounced(Intent):
     def summary(self) -> str:
         return f"SWAP coldkey to {self.new_coldkey_ss58} (moves all ownership)"
 
+    def spend(self) -> Spend:
+        # The whole transferable balance leaves, so a spend cap blocks the swap.
+        return UNBOUNDED
+
     async def warnings(self, substrate, signer_address: str) -> list[str]:
         return [
             "irreversible: balance, stake, and subnet ownership move to the new coldkey",
@@ -138,7 +164,7 @@ class ClearColdkeySwapAnnouncement(Intent):
     execute block plus the reannouncement delay — i.e. roughly the
     announcement delay (~5 days) PLUS the reannouncement delay (~1 day) after
     announcing — so it cannot be used to rapidly cycle announcements. Nothing
-    moves; a fresh ``announce_coldkey_swap`` can be made afterwards. If the
+    moves; use ``swap_coldkey`` for a new swap, since announcements are closed. If the
     announcement was made by an attacker, ``dispute_coldkey_swap`` is the
     right call instead.
     """
@@ -183,3 +209,29 @@ class DisputeColdkeySwap(Intent):
 
     async def warnings(self, substrate, signer_address: str) -> list[str]:
         return ["blocks the swap until the triumvirate resolves the dispute"]
+
+
+@register
+@dataclass
+class ReleaseOwnColdkeySwapDestinationReservation(Intent):
+    """Free a coldkey-swap destination reservation that names this account.
+
+    Announce exclusively reserves its destination so a third party cannot
+    register that address as a hotkey during the delay. If someone else
+    announced a swap into your coldkey (or you no longer want the hold), sign
+    this from the reserved destination to drop exclusivity. The announcer's
+    announcement may still exist; reservations also expire after
+    ``when + reannouncement delay``.
+    """
+
+    op = "release_own_coldkey_swap_destination_reservation"
+    signer = "coldkey"
+    wraps = (("SubtensorModule", "release_own_coldkey_swap_destination_reservation"),)
+
+    async def build(self, substrate, wallet: Any):
+        return await substrate.compose(
+            calls.SubtensorModule.release_own_coldkey_swap_destination_reservation()
+        )
+
+    def summary(self) -> str:
+        return "release this account's coldkey-swap destination reservation"

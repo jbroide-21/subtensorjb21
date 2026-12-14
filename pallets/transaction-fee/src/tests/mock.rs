@@ -1,13 +1,13 @@
 #![allow(clippy::arithmetic_side_effects, clippy::unwrap_used)]
 
 use core::num::NonZeroU64;
+use std::cell::RefCell;
 
 use crate::TransactionFeeHandler;
 use frame_support::pallet_prelude::Zero;
 use frame_support::{
     PalletId, assert_ok, derive_impl, parameter_types,
     traits::{Everything, Hooks, PrivilegeCmp},
-    weights::IdentityFee,
 };
 use frame_system::{self as system, EnsureRoot, RawOrigin, limits};
 pub use pallet_subtensor::*;
@@ -47,6 +47,7 @@ frame_support::construct_runtime!(
         Preimage: pallet_preimage::{Pallet, Call, Storage, Event<T>} = 10,
         Crowdloan: pallet_crowdloan::{Pallet, Call, Storage, Event<T>} = 11,
         TransactionPayment: pallet_transaction_payment = 12,
+        CommitmentsPallet: pallet_commitments = 13,
     }
 );
 
@@ -133,7 +134,7 @@ impl pallet_transaction_payment::Config for Test {
     // Convert dispatch weight to a chargeable fee.
     type WeightToFee = crate::LinearWeightToFee;
     type OperationalFeeMultiplier = OperationalFeeMultiplier;
-    type LengthToFee = IdentityFee<Balance>;
+    type LengthToFee = crate::LinearLengthToFee;
     type FeeMultiplierUpdate = ConstFeeMultiplier<FeeMultiplier>;
     type WeightInfo = pallet_transaction_payment::weights::SubstrateWeight<Test>;
 }
@@ -142,15 +143,28 @@ pub struct MockAuthorshipProvider;
 
 pub const MOCK_BLOCK_BUILDER: u64 = 12345u64;
 
+thread_local! {
+    static MOCK_BLOCK_AUTHOR: RefCell<Option<U256>> =
+        RefCell::new(Some(U256::from(MOCK_BLOCK_BUILDER)));
+}
+
+pub fn set_mock_block_author(author: Option<U256>) {
+    MOCK_BLOCK_AUTHOR.with(|mock_author| *mock_author.borrow_mut() = author);
+}
+
+fn mock_block_author() -> Option<U256> {
+    MOCK_BLOCK_AUTHOR.with(|mock_author| *mock_author.borrow())
+}
+
 impl AuthorshipInfo<U256> for MockAuthorshipProvider {
     fn author() -> Option<U256> {
-        Some(U256::from(MOCK_BLOCK_BUILDER))
+        mock_block_author()
     }
 }
 
 impl AuthorshipInfo<U256> for Test {
     fn author() -> Option<U256> {
-        Some(U256::from(MOCK_BLOCK_BUILDER))
+        mock_block_author()
     }
 }
 
@@ -240,6 +254,7 @@ parameter_types! {
 }
 
 impl pallet_subtensor::Config for Test {
+    type HotkeyOwnerPolicy = ();
     type RuntimeCall = RuntimeCall;
     type Currency = Balances;
     type InitialIssuance = InitialIssuance;
@@ -303,6 +318,7 @@ impl pallet_subtensor::Config for Test {
     type Yuma3On = InitialYuma3On;
     type Preimages = ();
     type AlphaAssets = AlphaAssets;
+    type Lending = ();
     type InitialColdkeySwapAnnouncementDelay = InitialColdkeySwapAnnouncementDelay;
     type InitialColdkeySwapReannouncementDelay = InitialColdkeySwapReannouncementDelay;
     type InitialDissolveNetworkScheduleDuration = InitialDissolveNetworkScheduleDuration;
@@ -323,6 +339,9 @@ impl pallet_subtensor::Config for Test {
     type BurnAccountId = BurnAccountId;
     type InitialMaxEpochsPerBlock = MaxEpochsPerBlock;
     type WeightInfo = ();
+    // This mock exercises both the historical Alpha map and AlphaV2. Keep the
+    // compatibility path enabled just like the pallet-subtensor migration mocks.
+    type LegacyAlphaCompatibility = frame_support::traits::ConstBool<true>;
 }
 
 parameter_types! {
@@ -350,6 +369,7 @@ parameter_types! {
 }
 
 impl pallet_crowdloan::Config for Test {
+    type FinalizationCallFilter = frame_support::traits::Everything;
     type PalletId = CrowdloanPalletId;
     type Currency = Balances;
     type RuntimeCall = RuntimeCall;
@@ -451,14 +471,66 @@ impl PrivilegeCmp<OriginCaller> for OriginPrivilegeCmp {
     }
 }
 
+pub struct TestCanCommit;
+impl pallet_commitments::CanCommit<U256> for TestCanCommit {
+    type Error = pallet_subtensor::Error<Test>;
+
+    fn validate(_: NetUid, _: &U256) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn validation_weight() -> Weight {
+        Weight::zero()
+    }
+}
+
+pub struct TestTempo;
+impl pallet_commitments::GetTempoInterface for TestTempo {
+    fn get_epoch_index(_: NetUid, block: u64) -> u64 {
+        block / 360
+    }
+}
+
+pub struct MaxCommitFields;
+impl frame_support::traits::Get<u32> for MaxCommitFields {
+    fn get() -> u32 {
+        16
+    }
+}
+impl scale_info::TypeInfo for MaxCommitFields {
+    type Identity = Self;
+
+    fn type_info() -> scale_info::Type {
+        scale_info::Type::builder()
+            .path(scale_info::Path::new("MaxCommitFields", module_path!()))
+            .composite(scale_info::build::Fields::unit())
+    }
+}
+
+impl pallet_commitments::Config for Test {
+    type Currency = Balances;
+    type WeightInfo = ();
+    type CanCommit = TestCanCommit;
+    type OnMetadataCommitment = ();
+    type MaxFields = MaxCommitFields;
+    type InitialDeposit = ConstTao<0>;
+    type FieldDeposit = ConstTao<0>;
+    type TempoInterface = TestTempo;
+    type CommitBurn = SubtensorModule;
+}
+
 pub struct CommitmentsI;
-impl pallet_subtensor::CommitmentsInterface for CommitmentsI {
+impl pallet_subtensor::CommitmentsInterface<AccountId> for CommitmentsI {
     fn purge_netuid(
         _netuid: NetUid,
         _weight_meter: &mut frame_support::weights::WeightMeter,
     ) -> bool {
         true
     }
+
+    fn purge_neuron(_netuid: NetUid, _account: &AccountId) {}
+
+    fn swap_neuron(_netuid: NetUid, _old_hotkey: &AccountId, _new_hotkey: &AccountId) {}
 }
 
 parameter_types! {
@@ -548,6 +620,7 @@ where
 // Build genesis storage according to the mock runtime.
 pub fn new_test_ext() -> sp_io::TestExternalities {
     sp_tracing::try_init_simple();
+    set_mock_block_author(Some(U256::from(MOCK_BLOCK_BUILDER)));
     let t = frame_system::GenesisConfig::<Test>::default()
         .build_storage()
         .unwrap();
@@ -610,13 +683,13 @@ pub fn register_ok_neuron(
     let result = SubtensorModule::burned_register(origin.clone(), netuid, hotkey_account_id);
 
     match result {
-        Ok(()) => {
+        Ok(_) => {
             // success
         }
         Err(e)
-            if e == Error::<Test>::TooManyRegistrationsThisInterval.into()
-                || e == Error::<Test>::NotEnoughBalanceToStake.into()
-                || e == Error::<Test>::ZeroBalanceAfterWithdrawn.into() =>
+            if e.error == Error::<Test>::TooManyRegistrationsThisInterval.into()
+                || e.error == Error::<Test>::NotEnoughBalanceToStake.into()
+                || e.error == Error::<Test>::ZeroBalanceAfterWithdrawn.into() =>
         {
             // Re-top-up and retry once (burn can be state-dependent).
             top_up_for_burn(netuid, coldkey_account_id);
@@ -652,7 +725,10 @@ pub fn remove_balance_from_coldkey_account(coldkey: &U256, tao: TaoBalance) {
 pub fn add_dynamic_network(hotkey: &U256, coldkey: &U256) -> NetUid {
     let netuid = SubtensorModule::get_next_netuid();
     let lock_cost = SubtensorModule::get_network_lock_cost();
-    add_balance_to_coldkey_account(coldkey, lock_cost.into());
+    add_balance_to_coldkey_account(
+        coldkey,
+        ExistentialDeposit::get().saturating_add(lock_cost.into()),
+    );
 
     assert_ok!(SubtensorModule::register_network(
         RawOrigin::Signed(*coldkey).into(),
@@ -700,38 +776,6 @@ pub(crate) fn swap_alpha_to_tao_ext(
 
 pub(crate) fn swap_alpha_to_tao(netuid: NetUid, alpha: AlphaBalance) -> (u64, u64) {
     swap_alpha_to_tao_ext(netuid, alpha, false)
-}
-
-pub(crate) fn swap_tao_to_alpha_ext(
-    netuid: NetUid,
-    tao: TaoBalance,
-    drop_fees: bool,
-) -> (u64, u64) {
-    if netuid.is_root() {
-        return (tao.into(), 0);
-    }
-
-    let order = GetAlphaForTao::<Test>::with_amount(tao);
-    let result = <Test as pallet::Config>::SwapInterface::swap(
-        netuid.into(),
-        order,
-        <Test as pallet::Config>::SwapInterface::max_price(),
-        drop_fees,
-        true,
-    );
-
-    assert_ok!(&result);
-
-    let result = result.unwrap();
-
-    // we don't want to have silent 0 comparisons in tests
-    assert!(!result.amount_paid_out.is_zero());
-
-    (result.amount_paid_out.to_u64(), result.fee_paid.to_u64())
-}
-
-pub(crate) fn swap_tao_to_alpha(netuid: NetUid, tao: TaoBalance) -> (u64, u64) {
-    swap_tao_to_alpha_ext(netuid, tao, false)
 }
 
 #[allow(dead_code)]
@@ -833,9 +877,9 @@ pub(crate) fn quote_remove_stake_after_alpha_fee(
     hotkey: &U256,
     netuid: NetUid,
     alpha: AlphaBalance,
-) -> (u64, u64) {
+) -> u64 {
     if netuid.is_root() {
-        return (alpha.into(), 0);
+        return alpha.into();
     }
 
     let call: RuntimeCall = RuntimeCall::SubtensorModule(pallet_subtensor::Call::remove_stake {
@@ -847,17 +891,15 @@ pub(crate) fn quote_remove_stake_after_alpha_fee(
     let tao_fee = pallet_transaction_payment::Pallet::<Test>::compute_fee(0, &info, 0.into());
 
     frame_support::storage::with_transaction(
-        || -> frame_support::storage::TransactionOutcome<
-            Result<(u64, u64), sp_runtime::DispatchError>,
-        > {
-            let alpha_balance =
-                SubtensorModule::get_stake_for_hotkey_and_coldkey_on_subnet(hotkey, coldkey, netuid);
+        || -> frame_support::storage::TransactionOutcome<Result<u64, sp_runtime::DispatchError>> {
+            let alpha_balance = SubtensorModule::get_stake_for_hotkey_and_coldkey_on_subnet(
+                hotkey, coldkey, netuid,
+            );
 
-            let mut alpha_fee =
-                pallet_subtensor_swap::Pallet::<Test>::get_alpha_amount_for_tao(
-                    netuid,
-                    tao_fee.into(),
-                );
+            let mut alpha_fee = pallet_subtensor_swap::Pallet::<Test>::get_alpha_amount_for_tao(
+                netuid,
+                tao_fee.into(),
+            );
 
             if alpha_fee.is_zero() {
                 alpha_fee = alpha_balance;
@@ -874,17 +916,17 @@ pub(crate) fn quote_remove_stake_after_alpha_fee(
                     alpha_fee,
                     0.into(),
                     true,
+                    false,
                 ));
             }
 
-            let alpha_after_fee =
-                SubtensorModule::get_stake_for_hotkey_and_coldkey_on_subnet(
-                    hotkey, coldkey, netuid,
-                );
+            let alpha_after_fee = SubtensorModule::get_stake_for_hotkey_and_coldkey_on_subnet(
+                hotkey, coldkey, netuid,
+            );
             let quoted_alpha = alpha.min(alpha_after_fee);
 
-            let quote = swap_alpha_to_tao(netuid, quoted_alpha);
-            frame_support::storage::TransactionOutcome::Rollback(Ok(quote))
+            let (tao_amount, _) = swap_alpha_to_tao(netuid, quoted_alpha);
+            frame_support::storage::TransactionOutcome::Rollback(Ok(tao_amount))
         },
     )
     .expect("transactional quote should not fail")

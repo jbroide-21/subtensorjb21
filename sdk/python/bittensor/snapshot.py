@@ -35,9 +35,11 @@ class Snapshot:
         self.collateral = namespaces.Collateral(self)
         self.delegation = namespaces.Delegation(self)
         self.epochs = namespaces.Epochs(self)
+        self.gamma = namespaces.Gamma(self)
         self.hyperparameters = namespaces.Hyperparameters(self)
         self.identity = namespaces.Identity(self)
         self.leasing = namespaces.Leasing(self)
+        self.lending = namespaces.Lending(self)
         self.locks = namespaces.Locks(self)
         self.neurons = namespaces.Neurons(self)
         self.prices = namespaces.Prices(self)
@@ -67,6 +69,10 @@ class Snapshot:
         """Read a pallet constant (constants only change with runtime upgrades)."""
         return await self._client.constant(item)
 
+    async def decode_commitment_registration(self, data: Any) -> Any:
+        """Decode a channel commitment against this snapshot's runtime metadata."""
+        return await self._client.decode_commitment_registration(data, block=self.block)
+
     # Registry reads, pinned -----------------------------------------------------
 
     async def read(self, name: str, **params: Any) -> Any:
@@ -78,6 +84,11 @@ class Snapshot:
         return read_registry.list_reads()
 
     # Chain metadata --------------------------------------------------------------
+
+    async def spec_version(self) -> int:
+        """The runtime spec version in this snapshot's state."""
+        block_hash = await self._client._block_hash(self.block)
+        return await self._client._substrate.spec_version(block_hash)
 
     async def timestamp(self) -> datetime:
         """UTC timestamp of this snapshot's block."""

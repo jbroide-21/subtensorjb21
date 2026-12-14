@@ -21,6 +21,7 @@ from typing import Any, Optional
 
 import bittensor_core as _core
 
+from ..account_mode import validate_account_mode
 from .const import SS58_FORMAT
 from .contract import (
     CallArgIR,
@@ -92,16 +93,23 @@ def is_valid_ss58_address(value: str, ss58_format: Optional[int] = None) -> bool
 
 
 def multisig_account(
-    signatories: list[str], threshold: int, ss58_format: int = SS58_FORMAT
+    signatories: list[str], threshold: int, ss58_format: int = SS58_FORMAT, *, account_mode="legacy"
 ) -> MultisigAccount:
     """Derive the deterministic M-of-N multisig account for a signer set."""
-    keys = [bytes.fromhex(ss58_decode(address)) for address in signatories]
-    account, sorted_keys = _core.multisig_account_id(keys, threshold)
+    # Membership is an account identity, not a payment destination. Preserve
+    # descriptors on payment paths, but accept receiving addresses here too.
+    from ..receiving import parse_recipient
+
+    keys = [bytes.fromhex(ss58_decode(parse_recipient(address).account)) for address in signatories]
+    account_mode = validate_account_mode(account_mode)
+    derive = _core.safe_multisig_account_id if account_mode == "safe" else _core.multisig_account_id
+    account, sorted_keys = derive(keys, threshold)
     return MultisigAccount(
         signatories=[ss58_encode(key, ss58_format) for key in sorted_keys],
         threshold=threshold,
         public_key=bytes(account),
         ss58_address=ss58_encode(bytes(account), ss58_format),
+        account_mode=account_mode,
     )
 
 
@@ -448,6 +456,87 @@ class RuntimeCodec:
         only the mode byte travels in the extrinsic.
         """
         data, extrinsic_hash = self._rt.encode_signed_extrinsic(
+            self.call_data(call),
+            public_key=bytes(public_key),
+            signature=bytes(signature),
+            signature_version=signature_version,
+            era=era,
+            nonce=nonce,
+            tip=tip,
+            tip_asset_id=tip_asset_id,
+            metadata_hash_enabled=metadata_hash_enabled,
+        )
+        return bytes(data), "0x" + bytes(extrinsic_hash).hex()
+
+    def encode_pq_commitment_extrinsic(
+        self,
+        call: CallBytes | bytes,
+        *,
+        public_key: bytes,
+        signature: bytes,
+        signature_version: int,
+        era: dict | str,
+        nonce: int,
+        tip: int,
+        tip_asset_id: Optional[int],
+        metadata_hash_enabled: bool = False,
+    ) -> tuple[bytes, str]:
+        """Encode a commitment variant without conflating legacy crypto selector 4."""
+        data, extrinsic_hash = self._rt.encode_pq_commitment_extrinsic(
+            self.call_data(call),
+            public_key=bytes(public_key),
+            signature=bytes(signature),
+            signature_version=signature_version,
+            era=era,
+            nonce=nonce,
+            tip=tip,
+            tip_asset_id=tip_asset_id,
+            metadata_hash_enabled=metadata_hash_enabled,
+        )
+        return bytes(data), "0x" + bytes(extrinsic_hash).hex()
+
+    def encode_slh_pq_migration_extrinsic(
+        self,
+        call: CallBytes | bytes,
+        *,
+        public_key: bytes,
+        signature: bytes,
+        signature_version: int,
+        era: dict | str,
+        nonce: int,
+        tip: int,
+        tip_asset_id: Optional[int],
+        metadata_hash_enabled: bool = False,
+    ) -> tuple[bytes, str]:
+        """Encode an SLH-DSA migration extrinsic without conflating legacy crypto selector 6."""
+        data, extrinsic_hash = self._rt.encode_slh_pq_migration_extrinsic(
+            self.call_data(call),
+            public_key=bytes(public_key),
+            signature=bytes(signature),
+            signature_version=signature_version,
+            era=era,
+            nonce=nonce,
+            tip=tip,
+            tip_asset_id=tip_asset_id,
+            metadata_hash_enabled=metadata_hash_enabled,
+        )
+        return bytes(data), "0x" + bytes(extrinsic_hash).hex()
+
+    def encode_ml_dsa_44_pq_migration_extrinsic(
+        self,
+        call: CallBytes | bytes,
+        *,
+        public_key: bytes,
+        signature: bytes,
+        signature_version: int,
+        era: dict | str,
+        nonce: int,
+        tip: int,
+        tip_asset_id: Optional[int],
+        metadata_hash_enabled: bool = False,
+    ) -> tuple[bytes, str]:
+        """Encode an ML-DSA-44 migration/sudo extrinsic (runtime variant 8)."""
+        data, extrinsic_hash = self._rt.encode_ml_dsa_44_pq_migration_extrinsic(
             self.call_data(call),
             public_key=bytes(public_key),
             signature=bytes(signature),

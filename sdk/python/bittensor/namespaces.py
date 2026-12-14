@@ -35,7 +35,7 @@ from .reads import subnets as _subnets
 from .reads.base import REGISTRY, ReadSpec
 from .reads.neurons import Neuron
 from .reads.staking import StakePosition
-from .reads.subnets import SubnetInfo
+from .reads.subnets import SubnetInfo, SubnetLifecycleState
 
 
 async def _scoped(view, block: Optional[int]):
@@ -150,6 +150,16 @@ class Subnets(_ReadNamespace):
 
     _category = "Subnets"
 
+    async def state(
+        self, netuid: int, block: Optional[int] = None
+    ) -> Optional[SubnetLifecycleState]:
+        """Reporting lifecycle for one subnet, including deferred dissolution."""
+        return await _subnets.subnet_state(await _scoped(self._view, block), netuid)
+
+    async def states(self, block: Optional[int] = None) -> dict[int, SubnetLifecycleState]:
+        """Reporting lifecycle for every active or dissolving subnet."""
+        return await _subnets.subnet_states(await _scoped(self._view, block))
+
     async def burn(self, netuid: int, block: Optional[int] = None) -> Balance:
         """Current burn (recycle) cost to register on a subnet."""
         return await _subnets.burn(await _scoped(self._view, block), netuid)
@@ -249,10 +259,22 @@ class Leasing(_ReadNamespace):
     _category = "Leases & crowdloans"
 
 
+class Lending(_ReadNamespace):
+    """Lending: the switches and parameters, markets, shorts, longs, and quotes."""
+
+    _category = "Lending"
+
+
 class Collateral(_ReadNamespace):
     """Miner registration collateral."""
 
     _category = "Mining & collateral"
+
+
+class Gamma(_ReadNamespace):
+    """Gamma deposits, balances, mint quotes, and the TAO/USD price."""
+
+    _category = "Gamma"
 
 
 class Locks(_ReadNamespace):
@@ -282,9 +304,11 @@ NAMESPACES: dict[str, type[_ReadNamespace]] = {
     "collateral": Collateral,
     "delegation": Delegation,
     "epochs": Epochs,
+    "gamma": Gamma,
     "hyperparameters": Hyperparameters,
     "identity": Identity,
     "leasing": Leasing,
+    "lending": Lending,
     "locks": Locks,
     "neurons": Neurons,
     "prices": Prices,

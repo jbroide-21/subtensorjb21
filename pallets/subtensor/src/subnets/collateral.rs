@@ -19,11 +19,17 @@
 
 use frame_support::storage::{TransactionOutcome, with_transaction};
 use safe_math::FixedExt;
+use sp_runtime::traits::CheckedAdd;
 use substrate_fixed::types::U64F64;
-use subtensor_runtime_common::{AuthorshipInfo, NetUid};
+use subtensor_runtime_common::NetUid;
 use subtensor_swap_interface::SwapHandler;
 
 use super::*;
+
+/// Accounting result shared with additive consumers of the registration payment path.
+pub struct RegistrationPayment {
+    pub alpha_recycled: AlphaBalance,
+}
 
 impl<T: Config> Pallet<T> {
     /// Collateral lock share (p) for a subnet as a fixed-point fraction in [0, 1).
@@ -94,14 +100,15 @@ impl<T: Config> Pallet<T> {
         coldkey: &T::AccountId,
         hotkey: &T::AccountId,
     ) -> Result<(), Error<T>> {
-        ColdkeyCollateralHotkeys::<T>::try_mutate(netuid, coldkey, |hotkeys| {
-            if hotkeys.contains(hotkey) {
-                return Ok(());
-            }
-            hotkeys
-                .try_push(hotkey.clone())
-                .map_err(|_| Error::<T>::ColdkeyCollateralPositionsFull)
-        })
+        let mut hotkeys = ColdkeyCollateralHotkeys::<T>::get(netuid, coldkey);
+        if hotkeys.contains(hotkey) {
+            return Ok(());
+        }
+        hotkeys
+            .try_push(hotkey.clone())
+            .map_err(|_| Error::<T>::ColdkeyCollateralPositionsFull)?;
+        ColdkeyCollateralHotkeys::<T>::insert(netuid, coldkey, hotkeys);
+        Ok(())
     }
 
     /// Drop `hotkey` from [`ColdkeyCollateralHotkeys`] when its collateral row
@@ -271,25 +278,24 @@ impl<T: Config> Pallet<T> {
     ///
     /// Callers that also mutate registration state should wrap this in
     /// `with_transaction` so a later failure rolls the payment back.
-    pub fn pay_registration(
+    pub fn pay_registration_with_result(
         netuid: NetUid,
         hotkey: &T::AccountId,
         coldkey: &T::AccountId,
         burned_share: TaoBalance,
         collateral_topup: TaoBalance,
-    ) -> DispatchResult {
+        resnapshot_drain: bool,
+    ) -> Result<RegistrationPayment, DispatchError> {
         let total_charge = burned_share.saturating_add(collateral_topup);
         if total_charge.is_zero() {
-            Self::resnapshot_collateral_drain(netuid, hotkey, coldkey);
-            return Ok(());
+            if resnapshot_drain {
+                Self::resnapshot_collateral_drain(netuid, hotkey, coldkey);
+            }
+            return Ok(RegistrationPayment {
+                alpha_recycled: AlphaBalance::ZERO,
+            });
         }
 
-        let tao_paid = Self::transfer_tao_to_subnet(netuid, coldkey, total_charge)?;
-        // `transfer_tao_to_subnet` clips to keep-alive; never accept a short fill.
-        ensure!(
-            tao_paid == total_charge,
-            Error::<T>::NotEnoughBalanceToStake
-        );
         // Bound the AMM fill whenever any of the charge is collateral. A naked
         // `max_price()` lets a delayed/shielded inclusion clear at an
         // arbitrarily worse rate; burn-only registrations keep the historical
@@ -299,28 +305,31 @@ impl<T: Config> Pallet<T> {
         } else {
             Self::collateral_purchase_limit_price(netuid)?
         };
+        // Registration is fill-or-kill for the entire combined charge. A
+        // partial AMM fill must not buy a UID with a discounted burn and bond.
+        if !collateral_topup.is_zero() {
+            let max_amount: TaoBalance = Self::get_max_amount_add(netuid, limit_price)?.into();
+            ensure!(total_charge <= max_amount, Error::<T>::SlippageTooHigh);
+        }
+        let tao_paid = Self::transfer_tao_to_subnet(netuid, coldkey, total_charge)?;
+        // `transfer_tao_to_subnet` clips to keep-alive; never accept a short fill.
+        ensure!(
+            tao_paid == total_charge,
+            Error::<T>::NotEnoughBalanceToStake
+        );
         let swap_result = Self::swap_tao_for_alpha(netuid, tao_paid, limit_price, false)?;
+        // Check the actual execution as well as the quote, including swap fees.
+        // The caller's transaction rolls back the transfer and swap on failure.
+        ensure!(
+            swap_result
+                .amount_paid_in
+                .checked_add(&swap_result.fee_paid)
+                == Some(total_charge),
+            Error::<T>::SlippageTooHigh
+        );
 
         // Fee to block author (same as `stake_into_subnet`).
-        let maybe_block_author_coldkey = T::AuthorshipProvider::author();
-        if let Some(block_author_coldkey) = maybe_block_author_coldkey {
-            Self::transfer_tao_from_subnet(
-                netuid,
-                &block_author_coldkey,
-                swap_result.fee_to_block_author.into(),
-            )?;
-        } else if let Some(subnet_account_id) = Self::get_subnet_account_id(netuid) {
-            let _ = Self::burn_tao(&subnet_account_id, swap_result.fee_to_block_author.into());
-        }
-
-        let consumed_tao = swap_result
-            .amount_paid_in
-            .saturating_add(swap_result.fee_paid);
-        let refund_tao = tao_paid.saturating_sub(consumed_tao);
-        if !refund_tao.is_zero() {
-            Self::transfer_tao_from_subnet(netuid, coldkey, refund_tao)?;
-            TotalStake::<T>::mutate(|total| *total = total.saturating_sub(refund_tao));
-        }
+        Self::settle_tao_fee_to_author(netuid, swap_result.fee_to_block_author.into())?;
 
         Self::record_tao_inflow(netuid, swap_result.amount_paid_in.into());
 
@@ -328,8 +337,12 @@ impl<T: Config> Pallet<T> {
         if total_alpha.is_zero() {
             // Dust: payment already settled via the single swap; nothing to
             // stake or remove from AlphaOut.
-            Self::resnapshot_collateral_drain(netuid, hotkey, coldkey);
-            return Ok(());
+            if resnapshot_drain {
+                Self::resnapshot_collateral_drain(netuid, hotkey, coldkey);
+            }
+            return Ok(RegistrationPayment {
+                alpha_recycled: AlphaBalance::ZERO,
+            });
         }
 
         let burn_w = u64::from(burned_share) as u128;
@@ -356,8 +369,12 @@ impl<T: Config> Pallet<T> {
         }
 
         if lock_alpha.is_zero() {
-            Self::resnapshot_collateral_drain(netuid, hotkey, coldkey);
-            return Ok(());
+            if resnapshot_drain {
+                Self::resnapshot_collateral_drain(netuid, hotkey, coldkey);
+            }
+            return Ok(RegistrationPayment {
+                alpha_recycled: burn_alpha,
+            });
         }
 
         ensure!(
@@ -374,7 +391,9 @@ impl<T: Config> Pallet<T> {
         }
 
         Self::cleanup_lock_if_zero(coldkey, netuid);
-        LastColdkeyHotkeyStakeBlock::<T>::insert(coldkey, hotkey, Self::get_current_block_as_u64());
+        if netuid.is_root() {
+            Self::touch_root_stake_age(coldkey, hotkey);
+        }
 
         let lock_tao = if total_w == 0 {
             TaoBalance::ZERO
@@ -407,7 +426,27 @@ impl<T: Config> Pallet<T> {
             total_locked,
         });
 
-        Ok(())
+        Ok(RegistrationPayment {
+            alpha_recycled: burn_alpha,
+        })
+    }
+
+    pub fn pay_registration(
+        netuid: NetUid,
+        hotkey: &T::AccountId,
+        coldkey: &T::AccountId,
+        burned_share: TaoBalance,
+        collateral_topup: TaoBalance,
+    ) -> DispatchResult {
+        Self::pay_registration_with_result(
+            netuid,
+            hotkey,
+            coldkey,
+            burned_share,
+            collateral_topup,
+            true,
+        )
+        .map(|_| ())
     }
 
     /// Credit `alpha` onto `(netuid, hotkey, coldkey)` collateral. When
@@ -493,7 +532,13 @@ impl<T: Config> Pallet<T> {
         if emission.is_zero() {
             return AlphaBalance::ZERO;
         }
-        let old_locked = Self::get_miner_collateral_locked(netuid, hotkey, owner);
+        let Some(previous) = MinerCollateral::<T>::get((netuid, hotkey, owner)) else {
+            // Do not issue a storage delete for every ordinary miner without
+            // collateral. Still repair a stale reverse index if one exists.
+            Self::deindex_coldkey_collateral_hotkey(netuid, owner, hotkey);
+            return AlphaBalance::ZERO;
+        };
+        let old_locked = previous.locked;
         let captured =
             MinerCollateral::<T>::mutate_exists((netuid, hotkey, owner), |maybe_state| {
                 let Some(state) = maybe_state else {
@@ -508,9 +553,7 @@ impl<T: Config> Pallet<T> {
                     if captured.is_zero() {
                         return AlphaBalance::ZERO;
                     }
-                    Self::increase_stake_for_hotkey_and_coldkey_on_subnet(
-                        hotkey, owner, netuid, captured,
-                    );
+                    Self::credit_epoch_owner_emission(hotkey, owner, netuid, captured);
                     state.locked = state.locked.saturating_add(captured);
                     return captured;
                 }
@@ -566,9 +609,7 @@ impl<T: Config> Pallet<T> {
         );
         ensure!(!alpha.is_zero(), Error::<T>::AmountTooLow);
 
-        let stake = Self::get_stake_for_hotkey_and_coldkey_on_subnet(&hotkey, &coldkey, netuid);
-        let already_locked = Self::get_miner_collateral_locked(netuid, &hotkey, &coldkey);
-        let free_alpha = stake.saturating_sub(already_locked);
+        let free_alpha = Self::available_to_unstake_from_hotkey(&coldkey, &hotkey, netuid);
         let from_stake = free_alpha.min(alpha);
         let shortfall_alpha = alpha.saturating_sub(from_stake);
 
@@ -603,15 +644,6 @@ impl<T: Config> Pallet<T> {
                 let mut added = AlphaBalance::ZERO;
 
                 if !from_stake.is_zero() {
-                    // Re-check coverage inside the transaction: stake may have
-                    // moved since the preflight read.
-                    let stake_now =
-                        Self::get_stake_for_hotkey_and_coldkey_on_subnet(&hotkey, &coldkey, netuid);
-                    let locked_now = Self::get_miner_collateral_locked(netuid, &hotkey, &coldkey);
-                    ensure!(
-                        stake_now.saturating_sub(locked_now) >= from_stake,
-                        Error::<T>::StakeUnavailable
-                    );
                     Self::credit_miner_collateral(netuid, &hotkey, &coldkey, from_stake, false)?;
                     added = added.saturating_add(from_stake);
                 }

@@ -36,7 +36,7 @@ root logger, so it stays silent unless your application opts in:
 import importlib.metadata as _importlib_metadata
 import logging as _logging
 
-from . import evm, http_auth, intents, reads, timelock, wallets
+from . import evm, http_auth, intents, reads, services, timelock, wallets
 from ._generated import calls, constants, storage
 from ._generated import runtime_apis as runtime_api
 from ._substrate import RpcSubstrate, Substrate
@@ -68,7 +68,12 @@ from .reads import (
     StakePosition,
     StakeValuation,
     SubnetInfo,
+    SubnetLifecycleState,
     SwapQuote,
+)
+from .registration_sponsorship import (
+    RegistrationSponsorship,
+    RegistrationSponsorshipRequired,
 )
 from .result import (
     BittensorError,
@@ -77,6 +82,8 @@ from .result import (
     ErrorCode,
     ExtrinsicResult,
     PolicyError,
+    RpcConnectionError,
+    RpcPolicyError,
 )
 from .signing import (
     KeyedWallet,
@@ -137,7 +144,10 @@ __all__ = [
     "MetagraphNeuron",
     "NeuronCommitment",
     "SubnetInfo",
+    "SubnetLifecycleState",
     "Balance",
+    "RegistrationSponsorship",
+    "RegistrationSponsorshipRequired",
     "UnitMismatchError",
     "tao",
     "alpha",
@@ -156,6 +166,8 @@ __all__ = [
     "ConnectionNotReady",
     "ErrorCode",
     "PolicyError",
+    "RpcConnectionError",
+    "RpcPolicyError",
     "Wallet",
     "wallet",  # lowercase alias for Wallet
     "wallets",
@@ -168,6 +180,8 @@ __all__ = [
     # Hotkey-signed HTTP requests (btauth/1): the identity layer for
     # miner/validator traffic. Sign and verify only — bring your own HTTP.
     "http_auth",
+    # Calling the services published on subnets, signed with btauth/1
+    "services",
     # Generated chain vocabulary (descriptors for query/runtime/constant, and
     # raw call builders for the submit_call escape hatch)
     "storage",

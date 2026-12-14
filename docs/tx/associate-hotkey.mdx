@@ -15,7 +15,7 @@ take over the hotkey.
 
 | Signer | Origin | Pallet | Wraps |
 | --- | --- | --- | --- |
-| `coldkey` | signed account (pallet role may apply) | SubtensorModule | [`SubtensorModule.try_associate_hotkey`](/code/pallets/subtensor/src/macros/dispatches.rs#L1543-L1551) |
+| `coldkey` | signed account (pallet role may apply) | SubtensorModule | [`SubtensorModule.try_associate_hotkey`](/code/pallets/subtensor/src/macros/dispatches.rs#L1720-L1728) |
 
 ## Parameters
 
@@ -62,11 +62,11 @@ result = sub.execute_tool("associate_hotkey", {...}, wallet)
 
 ## On-chain implementation
 
-`SubtensorModule.try_associate_hotkey` — [`pallets/subtensor/src/macros/dispatches.rs#L1545`](/code/pallets/subtensor/src/macros/dispatches.rs#L1543-L1551):
+`SubtensorModule.try_associate_hotkey` — [`pallets/subtensor/src/macros/dispatches.rs#L1722`](/code/pallets/subtensor/src/macros/dispatches.rs#L1720-L1728):
 
 ```rust
 #[pallet::call_index(91)]
-#[pallet::weight(<T as crate::pallet::Config>::WeightInfo::try_associate_hotkey())]
+#[pallet::weight(<T as crate::pallet::Config>::WeightInfo::try_associate_hotkey().saturating_add(Pallet::<T>::hotkey_owner_policy_weight().saturating_mul(1)))]
 pub fn try_associate_hotkey(origin: OriginFor<T>, hotkey: T::AccountId) -> DispatchResult {
     let coldkey = ensure_signed(origin)?;
 
@@ -76,6 +76,6 @@ pub fn try_associate_hotkey(origin: OriginFor<T>, hotkey: T::AccountId) -> Dispa
 }
 ```
 
-Delegates to [`do_try_associate_hotkey`](/code/pallets/subtensor/src/staking/account.rs#L4).
+Delegates to [`do_try_associate_hotkey`](/code/pallets/subtensor/src/staking/account.rs#L7).
 
 Every file is browsable under [/code](/code) exactly as built into the runtime, or as plain text under `/code/raw/<path>` (index: [`/code/index.json`](/code/index.json)).

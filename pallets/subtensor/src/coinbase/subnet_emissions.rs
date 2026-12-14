@@ -347,46 +347,14 @@ impl<T: Config> Pallet<T> {
         offset_flows
     }
 
-    // Price-based emission shares: each subnet's share is its EMA price normalized
-    // by the sum of EMA prices, passed through the emission gate. Emit-disabled
-    // subnets are zeroed and their share redistributed to enabled subnets in
-    // `get_subnet_block_emissions`, so the effective emission is
-    // e_i = gate(s_i) * s_i / sum(gate(s_j) * s_j) over emit-enabled subnets.
+    // Price-based emission shares: normalize EMA prices, then pass the result
+    // through the emission gate. The shares are purely EMA-price based: no other
+    // factor reweights them. In particular `MinerBurned`, the share of a subnet's
+    // miner emission that its owner withholds, does not lower its share.
+    // Emit-disabled subnets are zeroed and their share redistributed to enabled
+    // subnets in `get_subnet_block_emissions`.
     pub(crate) fn get_shares(subnets_to_emit_to: &[NetUid]) -> BTreeMap<NetUid, U64F64> {
-        let price_shares = Self::get_shares_price_ema(subnets_to_emit_to);
-
-        // Weight each subnet's price share by (1 - miner_burned), then
-        // renormalize. The effective emission is proportional to
-        // price_i * (1 - miner_burned_i).
-        // - (1 - miner_burned) reallocates away from subnets that withhold miner emission.
-        let zero = U64F64::saturating_from_num(0);
-        let one = U64F64::saturating_from_num(1);
-        let weighted: BTreeMap<NetUid, U64F64> = price_shares
-            .iter()
-            .map(|(netuid, share)| {
-                let burned = U64F64::saturating_from_num(MinerBurned::<T>::get(netuid)).min(one);
-                let factor = one.saturating_sub(burned);
-
-                (*netuid, share.saturating_mul(factor))
-            })
-            .collect();
-
-        let total_weight = weighted
-            .values()
-            .copied()
-            .fold(zero, |acc, w| acc.saturating_add(w));
-
-        let mut shares = if total_weight > zero {
-            weighted
-                .into_iter()
-                .map(|(netuid, w)| (netuid, w.safe_div(total_weight)))
-                .collect()
-        } else {
-            // The combined weight zeroes out for every subnet (e.g. no root stake, or
-            // every subnet burning all of its miner emission); fall back to the
-            // unweighted price shares so the block's emission is not stranded.
-            price_shares
-        };
+        let mut shares = Self::get_shares_price_ema(subnets_to_emit_to);
 
         Self::maybe_update_emission_gate_bar(&shares);
         Self::apply_emission_gate(&mut shares);
@@ -510,7 +478,7 @@ impl<T: Config> Pallet<T> {
 
     // Implementation of shares that uses subnet EMA prices (SubnetMovingPrice),
     // not the active/spot alpha price.
-    fn get_shares_price_ema(subnets_to_emit_to: &[NetUid]) -> BTreeMap<NetUid, U64F64> {
+    pub(crate) fn get_shares_price_ema(subnets_to_emit_to: &[NetUid]) -> BTreeMap<NetUid, U64F64> {
         // Get sum of alpha moving prices
         let total_moving_prices = subnets_to_emit_to
             .iter()

@@ -9,6 +9,7 @@ use jsonrpsee::{
 use sp_blockchain::HeaderBackend;
 use sp_runtime::{AccountId32, traits::Block as BlockT};
 use std::sync::Arc;
+use subtensor_custom_rpc_runtime_api::normalize_metagraph_indices;
 use subtensor_runtime_common::{MechId, NetUid, TaoBalance};
 
 use sp_api::ProvideRuntimeApi;
@@ -102,6 +103,12 @@ pub trait SubtensorCustomApi<BlockHash> {
         netuid: NetUid,
         at: Option<BlockHash>,
     ) -> RpcResult<Vec<u8>>;
+    #[method(name = "subnetInfo_getSubnetEmissionWeights")]
+    fn get_subnet_emission_weights(
+        &self,
+        netuid: NetUid,
+        at: Option<BlockHash>,
+    ) -> RpcResult<Vec<u8>>;
     #[method(name = "subnetInfo_getSelectiveMechagraph")]
     fn get_selective_mechagraph(
         &self,
@@ -154,15 +161,8 @@ pub trait SubtensorCustomApi<BlockHash> {
     /// Network-wide total beta basket NAV across all validators, in TAO.
     #[method(name = "betaBasket_getTotalNav")]
     fn get_root_basket_total_nav(&self, at: Option<BlockHash>) -> RpcResult<TaoBalance>;
-    /// A validator's basket weight vector: SCALE-encoded `Vec<(NetUid, u16)>` (its strategy).
-    #[method(name = "betaBasket_getValidatorWeights")]
-    fn get_validator_weights(
-        &self,
-        hotkey: AccountId32,
-        at: Option<BlockHash>,
-    ) -> RpcResult<Vec<u8>>;
     /// Full explorer-facing basket summary for one validator: SCALE-encoded `BasketSummary`
-    /// (NAV realizable + spot, shares, lifetime deposited/redeemed, weights, holdings).
+    /// (NAV realizable + spot, shares, lifetime deposited/redeemed, holdings).
     #[method(name = "betaBasket_getValidatorSummary")]
     fn get_validator_basket_summary(
         &self,
@@ -553,6 +553,7 @@ where
         metagraph_index: Vec<u16>,
         at: Option<<Block as BlockT>::Hash>,
     ) -> RpcResult<Vec<u8>> {
+        let metagraph_index = normalize_metagraph_indices(metagraph_index);
         let api = self.client.runtime_api();
         let at = at.unwrap_or_else(|| self.client.info().best_hash);
 
@@ -582,6 +583,24 @@ where
         }
     }
 
+    #[allow(deprecated)]
+    fn get_subnet_emission_weights(
+        &self,
+        netuid: NetUid,
+        at: Option<<Block as BlockT>::Hash>,
+    ) -> RpcResult<Vec<u8>> {
+        let api = self.client.runtime_api();
+        let at = at.unwrap_or_else(|| self.client.info().best_hash);
+
+        match api.get_subnet_emission_weights(at, netuid) {
+            Ok(result) => Ok(result.encode()),
+            Err(e) => Err(Error::RuntimeError(format!(
+                "Unable to get subnet emission weights: {e:?}"
+            ))
+            .into()),
+        }
+    }
+
     fn get_selective_mechagraph(
         &self,
         netuid: NetUid,
@@ -589,6 +608,7 @@ where
         metagraph_index: Vec<u16>,
         at: Option<<Block as BlockT>::Hash>,
     ) -> RpcResult<Vec<u8>> {
+        let metagraph_index = normalize_metagraph_indices(metagraph_index);
         let api = self.client.runtime_api();
         let at = at.unwrap_or_else(|| self.client.info().best_hash);
 
@@ -726,22 +746,6 @@ where
         }
     }
 
-    fn get_validator_weights(
-        &self,
-        hotkey: AccountId32,
-        at: Option<<Block as BlockT>::Hash>,
-    ) -> RpcResult<Vec<u8>> {
-        let api = self.client.runtime_api();
-        let at = at.unwrap_or_else(|| self.client.info().best_hash);
-
-        match api.get_validator_weights(at, hotkey) {
-            Ok(result) => Ok(result.encode()),
-            Err(e) => {
-                Err(Error::RuntimeError(format!("Unable to get validator weights: {e:?}")).into())
-            }
-        }
-    }
-
     fn get_validator_basket_summary(
         &self,
         hotkey: AccountId32,
@@ -787,5 +791,20 @@ where
             ))
             .into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod selective_graph_tests {
+    use super::*;
+
+    #[test]
+    fn long_selections_are_deduplicated_without_rejecting_or_dropping_unknown_fields() {
+        assert_eq!(normalize_metagraph_indices(vec![54; 1_024]), vec![54]);
+        assert_eq!(normalize_metagraph_indices(vec![54, 1, 54, 1]), vec![1, 54]);
+        assert_eq!(
+            normalize_metagraph_indices(vec![u16::MAX; 1_024]),
+            vec![u16::MAX]
+        );
     }
 }

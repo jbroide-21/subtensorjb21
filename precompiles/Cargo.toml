@@ -11,6 +11,7 @@ repository = "https://github.com/RaoFoundation/subtensor/"
 targets = ["x86_64-unknown-linux-gnu"]
 
 [dependencies]
+subtensor-pq-consensus.workspace = true
 codec.workspace = true
 ed25519-dalek = { workspace = true, features = ["alloc"] }
 fp-evm.workspace = true
@@ -25,6 +26,7 @@ pallet-evm-precompile-modexp.workspace = true
 pallet-evm-precompile-sha3fips.workspace = true
 pallet-evm-precompile-simple.workspace = true
 pallet-evm-precompile-bn128.workspace = true
+pallet-evm-precompile-bls12381.workspace = true
 pallet-subtensor-proxy.workspace = true
 precompile-utils.workspace = true
 scale-info.workspace = true
@@ -39,7 +41,11 @@ pallet-subtensor-swap.workspace = true
 pallet-admin-utils.workspace = true
 subtensor-swap-interface.workspace = true
 pallet-crowdloan.workspace = true
+pallet-drand.workspace = true
+pallet-evm-chain-id.workspace = true
 pallet-shield.workspace = true
+pallet-scheduler.workspace = true
+pallet-timestamp.workspace = true
 
 [lints]
 workspace = true
@@ -47,18 +53,22 @@ workspace = true
 [features]
 default = ["std"]
 std = [
+	"subtensor-pq-consensus/std",
 	"codec/std",
 	"ed25519-dalek/std",
 	"fp-evm/std",
 	"frame-support/std",
 	"frame-system/std",
+	"hex/std",
 	"log/std",
 	"pallet-admin-utils/std",
 	"pallet-alpha-assets/std",
 	"pallet-balances/std",
+	"pallet-commitments/std",
 	"pallet-crowdloan/std",
 	"pallet-drand/std",
 	"pallet-evm-precompile-bn128/std",
+	"pallet-evm-precompile-bls12381/std",
 	"pallet-evm-chain-id/std",
 	"pallet-evm-precompile-dispatch/std",
 	"pallet-evm-precompile-modexp/std",
@@ -74,6 +84,7 @@ std = [
 	"pallet-timestamp/std",
 	"precompile-utils/std",
 	"scale-info/std",
+	"serde_json/std",
 	"sp-core/std",
 	"sp-io/std",
 	"sp-runtime/std",
@@ -87,6 +98,7 @@ runtime-benchmarks = [
 	"frame-system/runtime-benchmarks",
 	"pallet-admin-utils/runtime-benchmarks",
 	"pallet-balances/runtime-benchmarks",
+	"pallet-commitments/runtime-benchmarks",
 	"pallet-crowdloan/runtime-benchmarks",
 	"pallet-drand/runtime-benchmarks",
 	"pallet-evm/runtime-benchmarks",
@@ -103,9 +115,8 @@ runtime-benchmarks = [
 ]
 
 [dev-dependencies]
-pallet-drand = { workspace = true, features = ["std"] }
-pallet-evm-chain-id = { workspace = true, features = ["std"] }
+hex = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }
 pallet-preimage = { workspace = true, features = ["std"] }
-pallet-scheduler = { workspace = true, features = ["std"] }
-pallet-timestamp = { workspace = true, features = ["std"] }
+pallet-commitments = { workspace = true }
 precompile-utils = { workspace = true, features = ["std", "testing"] }

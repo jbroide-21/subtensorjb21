@@ -72,6 +72,7 @@ frame_support::construct_runtime!(
         Evm: pallet_evm = 12,
         AdminUtils: pallet_admin_utils = 13,
         EVMChainId: pallet_evm_chain_id = 14,
+        CommitmentsPallet: pallet_commitments = 16,
     }
 );
 
@@ -79,7 +80,10 @@ const EVM_DECIMALS_FACTOR: u64 = 1_000_000_000;
 
 parameter_types! {
     pub const BlockHashCount: u64 = 250;
+    // Defaults preserve the existing zero-cost mock; regressions can inject production gas costs.
+    pub static TestDbWeight: frame_support::weights::RuntimeDbWeight = frame_support::weights::RuntimeDbWeight { read: 0, write: 0 };
     pub const SS58Prefix: u8 = 42;
+    pub static BlockLength: limits::BlockLength = limits::BlockLength::max_with_normal_ratio(5 * 1024 * 1024, Perbill::from_percent(75));
     pub BlockWeights: limits::BlockWeights = limits::BlockWeights::with_sensible_defaults(
         Weight::from_parts(2_000_000_000_000, u64::MAX),
         Perbill::from_percent(75),
@@ -106,6 +110,7 @@ parameter_types! {
     pub const MaxAuthorities: u32 = 32;
     pub static BlockGasLimit: U256 = U256::max_value();
     pub WeightPerGas: Weight = Weight::from_parts(20_000, 0);
+    pub PrecompilesValue: crate::Precompiles<Runtime> = crate::Precompiles::new();
     pub const ProxyDepositBase: TaoBalance = TaoBalance::new(1);
     pub const ProxyDepositFactor: TaoBalance = TaoBalance::new(1);
     pub const MaxProxies: u32 = 20;
@@ -188,7 +193,9 @@ parameter_types! {
 #[derive_impl(frame_system::config_preludes::TestDefaultConfig)]
 impl frame_system::Config for Runtime {
     type BaseCallFilter = Everything;
+    type DbWeight = TestDbWeight;
     type BlockWeights = BlockWeights;
+    type BlockLength = BlockLength;
     type RuntimeOrigin = RuntimeOrigin;
     type RuntimeCall = RuntimeCall;
     type Hash = H256;
@@ -238,6 +245,7 @@ impl pallet_shield::Config for Runtime {
     type FindAuthors = ();
     type RuntimeCall = RuntimeCall;
     type ExtrinsicDecryptor = ();
+    type CarrierLocator = ();
     type WeightInfo = ();
 }
 
@@ -276,6 +284,17 @@ impl BalanceConverter for SubtensorEvmBalanceConverter {
     }
 }
 
+parameter_types! {
+    pub static MockEcFrozen: bool = false;
+    pub static MockPqAuthorized: bool = false;
+}
+
+impl crate::EcFreezePolicy for Runtime {
+    fn value_movement_frozen() -> bool {
+        MockEcFrozen::get() && !MockPqAuthorized::get()
+    }
+}
+
 impl pallet_evm::Config for Runtime {
     type BalanceConverter = SubtensorEvmBalanceConverter;
     type AccountProvider = pallet_evm::FrameSystemAccountProvider<Self>;
@@ -287,8 +306,8 @@ impl pallet_evm::Config for Runtime {
     type WithdrawOrigin = EnsureAddressNever<AccountId>;
     type AddressMapping = pallet_evm::HashedAddressMapping<BlakeTwo256>;
     type Currency = Balances;
-    type PrecompilesType = ();
-    type PrecompilesValue = ();
+    type PrecompilesType = crate::Precompiles<Self>;
+    type PrecompilesValue = PrecompilesValue;
     type ChainId = ();
     type BlockGasLimit = BlockGasLimit;
     type Runner = pallet_evm::runner::stack::Runner<Self>;
@@ -304,6 +323,7 @@ impl pallet_evm::Config for Runtime {
 }
 
 impl pallet_crowdloan::Config for Runtime {
+    type FinalizationCallFilter = frame_support::traits::Everything;
     type PalletId = CrowdloanPalletId;
     type Currency = Balances;
     type RuntimeCall = RuntimeCall;
@@ -385,13 +405,24 @@ mod test_crypto {
 
 impl pallet_evm_chain_id::Config for Runtime {}
 
+parameter_types! {
+    pub storage MockRegistrationDeposit: TaoBalance = TaoBalance::new(200_000_000);
+}
+
+impl pallet_admin_utils::RegistrationDepositInterface for MockRegistrationDeposit {
+    fn set(value: TaoBalance) {
+        MockRegistrationDeposit::set(&value);
+    }
+}
+
 impl pallet_admin_utils::Config for Runtime {
     type Aura = ();
     type Grandpa = ();
-    type AuthorityId = test_crypto::Public;
+    type AuthorityId = subtensor_pq_consensus::PqAuthorityId;
     type MaxAuthorities = MaxAuthorities;
     type Balance = TaoBalance;
     type WeightInfo = ();
+    type RegistrationDeposit = MockRegistrationDeposit;
 }
 
 impl pallet_drand::Config for Runtime {
@@ -431,17 +462,70 @@ impl AuthorshipInfo<AccountId> for MockAuthorshipProvider {
     }
 }
 
+pub struct TestCanCommit;
+impl pallet_commitments::CanCommit<AccountId> for TestCanCommit {
+    type Error = pallet_subtensor::Error<Runtime>;
+
+    fn validate(_: NetUid, _: &AccountId) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn validation_weight() -> Weight {
+        Weight::zero()
+    }
+}
+
+pub struct TestTempo;
+impl pallet_commitments::GetTempoInterface for TestTempo {
+    fn get_epoch_index(_: NetUid, block: u64) -> u64 {
+        block / 360
+    }
+}
+
+pub struct MaxCommitFields;
+impl frame_support::traits::Get<u32> for MaxCommitFields {
+    fn get() -> u32 {
+        16
+    }
+}
+impl TypeInfo for MaxCommitFields {
+    type Identity = Self;
+
+    fn type_info() -> scale_info::Type {
+        scale_info::Type::builder()
+            .path(scale_info::Path::new("MaxCommitFields", module_path!()))
+            .composite(scale_info::build::Fields::unit())
+    }
+}
+
+impl pallet_commitments::Config for Runtime {
+    type Currency = Balances;
+    type WeightInfo = ();
+    type CanCommit = TestCanCommit;
+    type OnMetadataCommitment = ();
+    type MaxFields = MaxCommitFields;
+    type InitialDeposit = subtensor_runtime_common::ConstTao<0>;
+    type FieldDeposit = subtensor_runtime_common::ConstTao<0>;
+    type TempoInterface = TestTempo;
+    type CommitBurn = SubtensorModule;
+}
+
 pub struct CommitmentsI;
-impl pallet_subtensor::CommitmentsInterface for CommitmentsI {
+impl pallet_subtensor::CommitmentsInterface<AccountId> for CommitmentsI {
     fn purge_netuid(
         _netuid: NetUid,
         _weight_meter: &mut frame_support::weights::WeightMeter,
     ) -> bool {
         true
     }
+
+    fn purge_neuron(_netuid: NetUid, _account: &AccountId) {}
+
+    fn swap_neuron(_netuid: NetUid, _old_hotkey: &AccountId, _new_hotkey: &AccountId) {}
 }
 
 impl pallet_subtensor::Config for Runtime {
+    type HotkeyOwnerPolicy = ();
     type RuntimeCall = RuntimeCall;
     type Currency = Balances;
     type InitialIssuance = InitialIssuance;
@@ -505,6 +589,7 @@ impl pallet_subtensor::Config for Runtime {
     type Yuma3On = InitialYuma3On;
     type Preimages = Preimage;
     type AlphaAssets = AlphaAssets;
+    type Lending = ();
     type InitialColdkeySwapAnnouncementDelay = InitialColdkeySwapAnnouncementDelay;
     type InitialColdkeySwapReannouncementDelay = InitialColdkeySwapReannouncementDelay;
     type InitialDissolveNetworkScheduleDuration = InitialDissolveNetworkScheduleDuration;
@@ -525,6 +610,7 @@ impl pallet_subtensor::Config for Runtime {
     type BurnAccountId = BurnAccountId;
     type InitialMaxEpochsPerBlock = MaxEpochsPerBlock;
     type WeightInfo = ();
+    type LegacyAlphaCompatibility = frame_support::traits::ConstBool<false>;
 }
 
 impl frame_support::traits::InstanceFilter<RuntimeCall> for ProxyType {
@@ -542,6 +628,8 @@ impl frame_support::traits::InstanceFilter<RuntimeCall> for ProxyType {
 }
 
 impl pallet_subtensor_proxy::Config for Runtime {
+    type SafeDerivationWeight = ();
+    type AccountPolicy = frame_support::traits::Everything;
     type RuntimeCall = RuntimeCall;
     type Currency = Balances;
     type ProxyType = ProxyType;
@@ -594,6 +682,24 @@ pub(crate) fn new_test_ext() -> sp_io::TestExternalities {
         .into();
     ext.execute_with(|| System::set_block_number(1));
     ext
+}
+
+pub(crate) struct DbWeightGuard(frame_support::weights::RuntimeDbWeight);
+impl Drop for DbWeightGuard {
+    fn drop(&mut self) {
+        TestDbWeight::set(self.0);
+    }
+}
+
+pub(crate) fn with_db_read_gas() -> (DbWeightGuard, u64) {
+    let prev = TestDbWeight::get();
+    TestDbWeight::set(frame_support::weights::RuntimeDbWeight {
+        read: 625 * WeightPerGas::get().ref_time(),
+        write: 0,
+    });
+    let gas = precompile_utils::prelude::RuntimeHelper::<Runtime>::db_read_gas_cost();
+    assert!(gas > 0);
+    (DbWeightGuard(prev), gas)
 }
 
 pub(crate) fn execute_precompile<PSet: PrecompileSet>(

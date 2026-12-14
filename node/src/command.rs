@@ -47,6 +47,9 @@ impl SubstrateCli for Cli {
         Ok(match id {
             "dev" => Box::new(chain_spec::localnet::localnet_config(true)?),
             "local" => Box::new(chain_spec::localnet::localnet_config(false)?),
+            "slh-dev" => Box::new(chain_spec::localnet::slh_localnet_config(true)?),
+            "slh-local" => Box::new(chain_spec::localnet::slh_localnet_config(false)?),
+            "ml-local" => Box::new(chain_spec::localnet::ml_localnet_config(true)?),
             "finney" => Box::new(chain_spec::finney::finney_mainnet_config()?),
             "devnet" => Box::new(chain_spec::devnet::devnet_config()?),
             "" | "test_finney" => Box::new(chain_spec::testnet::finney_testnet_config()?),
@@ -291,6 +294,7 @@ fn start_babe_service(
             cli.sealing,
             None,
             skip_history_backfill,
+            cli.enable_warp_sync_checkpoint_rpc,
         )
         .await
     }) {
@@ -346,6 +350,7 @@ fn start_aura_service(
             cli.sealing,
             Some(custom_service_signal_clone),
             skip_history_backfill,
+            cli.enable_warp_sync_checkpoint_rpc,
         )
         .await
     }) {

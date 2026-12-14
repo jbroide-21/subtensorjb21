@@ -9,6 +9,8 @@ serialize round-trip exactly, and compose+plan against the in-memory
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from bittensor import Policy, PolicyError
@@ -17,13 +19,26 @@ from bittensor.client import Client
 from bittensor.intents import REGISTRY, build
 from bittensor.intents._money import UNBOUNDED, _Unbounded
 from bittensor.intents.base import BuiltCall
+from bittensor.result import BittensorError, ChainError
 from tests.harness.fake_substrate import FakeSubstrate
-from tests.harness.samples import BOB, BOB_HOT, INTENT_SAMPLES, dev_wallet
+from tests.harness.samples import (
+    ALICE,
+    ALICE_HOT,
+    BOB,
+    BOB_HOT,
+    EMISSION_WEIGHTS_INFO,
+    INTENT_SAMPLES,
+    dev_wallet,
+    seed_gamma,
+)
 
 
 @pytest.fixture()
 def substrate() -> FakeSubstrate:
-    return FakeSubstrate()
+    fake = FakeSubstrate()
+    fake.seed_runtime("StakeInfoRuntimeApi", "get_stake_info_for_coldkey", [])
+    fake.seed_runtime("SubnetInfoRuntimeApi", "get_subnet_emission_weights", EMISSION_WEIGHTS_INFO)
+    return fake
 
 
 @pytest.fixture()
@@ -34,6 +49,24 @@ def client(substrate: FakeSubstrate) -> Client:
 @pytest.fixture(scope="module")
 def wallet():
     return dev_wallet()
+
+
+def _seed_root_claim_shortfall(substrate: FakeSubstrate) -> None:
+    substrate.seed("SubtensorModule", "StakingHotkeys", [ALICE], [BOB_HOT])
+    substrate.seed("SubtensorModule", "RootClaimableThreshold", [0], {"bits": 500_000 << 32})
+    substrate.seed("System", "Account", [ALICE], {"data": {"free": 0}})
+    substrate.seed_map("SubtensorModule", "NetworksAdded", [(0, True)])
+    substrate.seed_runtime(
+        "StakeInfoRuntimeApi",
+        "get_stake_info_for_coldkey",
+        [{"hotkey": BOB_HOT, "coldkey": ALICE, "netuid": 0, "stake": 1}],
+    )
+    substrate.seed_runtime("BetaBasketRuntimeApi", "get_root_basket_owed", 1_000_000)
+    substrate.seed_runtime(
+        "BetaBasketRuntimeApi", "get_root_basket_positions", [(BOB_HOT, 1, 1_000_000)]
+    )
+    substrate.seed_runtime("BetaBasketRuntimeApi", "get_basket_payout", 1_000_000)
+    substrate.seed_runtime("BetaBasketRuntimeApi", "get_validator_basket", [(0, 1)])
 
 
 def test_every_intent_has_a_sample():
@@ -70,18 +103,43 @@ def test_rejects_unknown_argument(op: str):
 
 @pytest.mark.parametrize("op", sorted(REGISTRY))
 @pytest.mark.asyncio
-async def test_composes_and_plans_offline(op: str, client: Client, wallet):
+async def test_composes_and_plans_offline(
+    op: str, client: Client, substrate: FakeSubstrate, wallet
+):
+    if op in ("claim_root", "claim_root_with_hotkey", "multisig_approve", "multisig_execute"):
+        substrate.seed(
+            "System",
+            "Account",
+            [wallet.coldkey.ss58_address],
+            {"data": {"free": 10**9}},
+        )
+    if "gamma" in op:
+        seed_gamma(substrate, wallet.coldkey.ss58_address)
+    if op in ("open_short", "close_long"):
+        # The collateral of a short and the repayment of a long leave the free balance.
+        substrate.seed(
+            "System",
+            "Account",
+            [wallet.coldkey.ss58_address],
+            {"data": {"free": 10**10}},
+        )
     plan = await client.plan(build(op, INTENT_SAMPLES[op]), wallet)
     assert plan.op == op
     assert plan.summary
     assert plan.signer in ("coldkey", "hotkey")
-    assert plan.fee == Balance.from_rao(124_414)
+    # Required Shield routes pay for both signed transactions.
+    required_shield = build(op, INTENT_SAMPLES[op]).semantic_intent().mev_shield_required
+    assert plan.fee == Balance.from_rao(248_828 if required_shield else 124_414)
     assert plan.ok, plan.violations
 
 
 @pytest.mark.parametrize("op", sorted(REGISTRY))
 @pytest.mark.asyncio
 async def test_build_returns_composed_call(op: str, substrate: FakeSubstrate, wallet):
+    if op in ("multisig_approve", "multisig_execute"):
+        substrate.seed(
+            "System", "Account", [wallet.coldkey.ss58_address], {"data": {"free": 10**9}}
+        )
     built = await build(op, INTENT_SAMPLES[op]).build(substrate, wallet)
     call = built.call if isinstance(built, BuiltCall) else built
     module, function, params = call
@@ -103,13 +161,98 @@ def test_spend_shape(op: str):
     assert isinstance(spend, (Balance, _Unbounded)) or spend is None
 
 
+@pytest.mark.parametrize("op", ["transfer_all", "swap_coldkey"])
+def test_spend_of_whole_balance_moves_is_unbounded(op: str):
+    assert build(op, INTENT_SAMPLES[op]).spend() is UNBOUNDED
+
+
+_STAKE_ON_7 = {"op": "add_stake", "hotkey_ss58": BOB_HOT, "netuid": 7, "amount_tao": 5.0}
+
+
+@pytest.mark.parametrize(
+    ("op", "args"),
+    [
+        ("multisig_execute", {"threshold": 2, "other_signatories": [BOB], "call": _STAKE_ON_7}),
+        ("multisig_threshold_1", {"other_signatories": [BOB], "call": _STAKE_ON_7}),
+        ("multisig_approve", {"threshold": 2, "other_signatories": [BOB], "call": _STAKE_ON_7}),
+        (
+            "execute_proxy_announced",
+            {
+                "delegate_ss58": BOB,
+                "real_ss58": ALICE,
+                "inner_op": "add_stake",
+                "inner_args": {k: v for k, v in _STAKE_ON_7.items() if k != "op"},
+            },
+        ),
+        (
+            # Saved bytes may differ from the in-policy inner_args they were announced with.
+            "execute_proxy_announced",
+            {
+                "delegate_ss58": BOB,
+                "real_ss58": ALICE,
+                "inner_op": "add_stake",
+                "inner_args": {"hotkey_ss58": BOB_HOT, "netuid": 1, "amount_tao": 0.5},
+                "announced_call_data": "0x00",
+            },
+        ),
+        (
+            "create_crowdloan",
+            {
+                "deposit_tao": 0.5,
+                "min_contribution_tao": 0.1,
+                "cap_tao": 10,
+                "end": 10**9,
+                "call": _STAKE_ON_7,
+            },
+        ),
+        ("swap_coldkey_announced", INTENT_SAMPLES["swap_coldkey_announced"]),
+        ("root_register", INTENT_SAMPLES["root_register"]),
+    ],
+)
+def test_policy_bounds_calls_dispatched_through_wrappers(op: str, args: dict):
+    violations = Policy(max_spend_tao=1, allowed_netuids=[1]).check(build(op, args), fee=None)
+    assert any("max_spend_tao" in violation for violation in violations), violations
+    assert any("allowed_netuids" in violation for violation in violations), violations
+
+
+@pytest.mark.parametrize("op", ["multisig_threshold_1", "create_crowdloan"])
+def test_inner_call_missing_arguments_is_a_value_error(op: str):
+    args = {**INTENT_SAMPLES[op], "call": {"op": "transfer"}}
+    args.pop("target_ss58", None)
+    with pytest.raises(
+        ValueError, match=r"Missing arguments for transfer: \['dest_ss58', 'amount_tao'\]"
+    ):
+        build(op, args)
+
+
+@pytest.mark.parametrize(
+    ("op", "args", "required"),
+    [
+        ("multisig_threshold_1", {}, True),
+        ("multisig_execute", {"threshold": 2}, True),
+        ("multisig_approve", {"threshold": 2}, True),
+        ("multisig_approve", {"threshold": 2, "timepoint": {"height": 1, "index": 0}}, False),
+    ],
+)
+def test_multisig_keeps_the_inner_call_shield_requirement(op: str, args: dict, required: bool):
+    call = {"op": "add_collateral", "netuid": 7, "amount_alpha": 1}
+    intent = build(op, {**args, "other_signatories": [BOB], "call": call})
+    assert intent.mev_shield_required is required
+
+
 class TestPolicyEnforcement:
     """Policy is the one enforcement point; prove it holds for every intent
     that declares a spend, not just hand-picked ones."""
 
     @pytest.mark.asyncio
-    async def test_spend_cap_blocks_every_spending_intent(self, client: Client, wallet):
+    async def test_spend_cap_blocks_every_spending_intent(
+        self, client: Client, substrate: FakeSubstrate, wallet
+    ):
         cap = Policy(max_spend_tao=0.000000001)  # 1 rao
+        # Covers the multisig opening deposit so multisig_execute reaches policy.
+        substrate.seed(
+            "System", "Account", [wallet.coldkey.ss58_address], {"data": {"free": 10**9}}
+        )
         blocked, leaked = [], []
         for op in sorted(REGISTRY):
             intent = build(op, INTENT_SAMPLES[op])
@@ -176,6 +319,306 @@ class TestExecuteFlow:
         assert signer == wallet.coldkey.ss58_address
         assert call.module == "Balances"
         assert call.function == "transfer_keep_alive"
+
+    @pytest.mark.asyncio
+    async def test_shielded_submission_enforces_intent_hard_stops(
+        self, client: Client, substrate: FakeSubstrate, wallet
+    ):
+        from bittensor.intents.registration import ClaimRoot
+
+        _seed_root_claim_shortfall(substrate)
+
+        with pytest.raises(PolicyError, match="below the reserved claim fee"):
+            await client.submit_shielded(ClaimRoot(), wallet)
+
+        assert not substrate.submissions
+
+    @pytest.mark.asyncio
+    async def test_shielded_batch_enforces_child_hard_stops(
+        self, client: Client, substrate: FakeSubstrate, wallet
+    ):
+        from bittensor.intents.batch import Batch
+        from bittensor.intents.registration import ClaimRoot
+        from bittensor.intents.transfer import Transfer
+
+        _seed_root_claim_shortfall(substrate)
+        intent = Batch(
+            intents=[
+                ClaimRoot(),
+                Transfer(dest_ss58=BOB, amount_tao=0.1),
+            ]
+        )
+
+        with pytest.raises(PolicyError, match=r"\[0\].*below the reserved claim fee"):
+            await client.submit_shielded(intent, wallet)
+
+        assert not substrate.submissions
+
+    @pytest.mark.asyncio
+    async def test_shielded_raw_call_propagates_finalization_request(self, client: Client, wallet):
+        from unittest.mock import AsyncMock
+
+        from bittensor._generated import calls
+        from tests.harness.fake_substrate import success_result
+
+        expected = success_result()
+        client._executor._submit_encrypted_call = AsyncMock(return_value=expected)
+
+        result = await client.submit_call(
+            calls.System.remark(remark="0x00"),
+            wallet,
+            shielded=True,
+            wait_for_inclusion=True,
+            wait_for_finalization=True,
+        )
+
+        assert result is expected
+        assert (
+            client._executor._submit_encrypted_call.await_args.kwargs["wait_for_finalization"]
+            is True
+        )
+
+    @pytest.mark.asyncio
+    async def test_shielded_inner_waits_for_its_own_finalization(
+        self, client: Client, substrate: FakeSubstrate, monkeypatch
+    ):
+        from unittest.mock import AsyncMock
+
+        from tests.harness.fake_substrate import success_result
+
+        outer = success_result(10)
+        inner = success_result(11)
+        monkeypatch.setattr(substrate, "block_time", AsyncMock(return_value=0))
+        finalized = AsyncMock(side_effect=[10, 11])
+        monkeypatch.setattr(substrate, "finalized_block_number", finalized)
+
+        async def find_inner(_extrinsic_hash, block_hash):
+            return inner if int(block_hash, 16) == 11 else None
+
+        monkeypatch.setattr(substrate, "find_extrinsic", AsyncMock(side_effect=find_inner))
+
+        result = await client._executor._resolve_shielded_inner(
+            outer,
+            "0xinner",
+            deadline=18,
+            wait_for_finalization=True,
+        )
+
+        assert result.extrinsic_id == inner.extrinsic_id
+        assert finalized.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_shielded_inner_finalization_recovers_from_transient_rpc_failure(
+        self, client: Client, substrate: FakeSubstrate, monkeypatch
+    ):
+        from unittest.mock import AsyncMock
+
+        from tests.harness.fake_substrate import success_result
+
+        outer = success_result(10)
+        inner = success_result(10)
+        monkeypatch.setattr(substrate, "block_time", AsyncMock(return_value=0))
+        finalized = AsyncMock(side_effect=[ConnectionError("finality unavailable"), 10])
+        monkeypatch.setattr(substrate, "finalized_block_number", finalized)
+        monkeypatch.setattr(substrate, "find_extrinsic", AsyncMock(return_value=inner))
+
+        result = await client._executor._resolve_shielded_inner(
+            outer,
+            "0xinner",
+            deadline=11,
+            wait_for_finalization=True,
+        )
+
+        assert result.extrinsic_id == inner.extrinsic_id
+        assert finalized.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_shielded_inner_finalization_fails_after_bounded_rpc_retries(
+        self, client: Client, substrate: FakeSubstrate, monkeypatch
+    ):
+        from unittest.mock import AsyncMock
+
+        from tests.harness.fake_substrate import success_result
+
+        outer = success_result(10)
+        inner = success_result(10)
+        monkeypatch.setattr(substrate, "block_time", AsyncMock(return_value=0))
+        finalized = AsyncMock(side_effect=ConnectionError("finality unavailable"))
+        monkeypatch.setattr(substrate, "finalized_block_number", finalized)
+        monkeypatch.setattr(substrate, "find_extrinsic", AsyncMock(return_value=inner))
+
+        with pytest.raises(ChainError, match=r"could not verify.*after 4 consecutive"):
+            await asyncio.wait_for(
+                client._executor._resolve_shielded_inner(
+                    outer,
+                    "0xinner",
+                    deadline=11,
+                    wait_for_finalization=True,
+                ),
+                timeout=1,
+            )
+
+        assert finalized.await_count == 4
+
+    @pytest.mark.asyncio
+    async def test_shielded_inner_finalization_fails_when_finality_stalls(
+        self, client: Client, substrate: FakeSubstrate, monkeypatch
+    ):
+        from unittest.mock import AsyncMock
+
+        from tests.harness.fake_substrate import success_result
+
+        outer = success_result(10)
+        inner = success_result(10)
+        monkeypatch.setattr(substrate, "block_time", AsyncMock(return_value=0))
+        finalized = AsyncMock(return_value=9)
+        monkeypatch.setattr(substrate, "finalized_block_number", finalized)
+        monkeypatch.setattr(substrate, "find_extrinsic", AsyncMock(return_value=inner))
+
+        with pytest.raises(ChainError, match=r"did not finalize after 36 polls"):
+            await client._executor._resolve_shielded_inner(
+                outer,
+                "0xinner",
+                deadline=11,
+                wait_for_finalization=True,
+            )
+
+        assert finalized.await_count == 36
+
+    @pytest.mark.asyncio
+    async def test_shielded_inner_finalization_recovers_from_canonical_hash_rpc_failure(
+        self, client: Client, substrate: FakeSubstrate, monkeypatch
+    ):
+        from unittest.mock import AsyncMock
+
+        from tests.harness.fake_substrate import success_result
+
+        outer = success_result(10)
+        inner = success_result(10)
+        block_hash = await substrate.block_hash(10)
+        monkeypatch.setattr(substrate, "block_time", AsyncMock(return_value=0))
+        monkeypatch.setattr(substrate, "finalized_block_number", AsyncMock(return_value=10))
+        hashes = AsyncMock(
+            side_effect=[block_hash, ConnectionError("block hash unavailable"), block_hash]
+        )
+        monkeypatch.setattr(substrate, "block_hash", hashes)
+        monkeypatch.setattr(substrate, "find_extrinsic", AsyncMock(return_value=inner))
+
+        result = await client._executor._resolve_shielded_inner(
+            outer,
+            "0xinner",
+            deadline=11,
+            wait_for_finalization=True,
+        )
+
+        assert result.extrinsic_id == inner.extrinsic_id
+        assert hashes.await_count == 3
+
+    @pytest.mark.asyncio
+    async def test_shielded_inner_finalization_bounds_hung_canonical_hash_rpc(
+        self, client: Client, substrate: FakeSubstrate, monkeypatch
+    ):
+        from unittest.mock import AsyncMock
+
+        from tests.harness.fake_substrate import success_result
+
+        outer = success_result(10)
+        inner = success_result(10)
+        block_hash = await substrate.block_hash(10)
+        calls = 0
+        never_returns = asyncio.Event()
+
+        async def hanging_canonical_hash(_block):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return block_hash
+            return await never_returns.wait()
+
+        monkeypatch.setattr(substrate, "block_time", AsyncMock(return_value=0))
+        monkeypatch.setattr(substrate, "finalized_block_number", AsyncMock(return_value=10))
+        monkeypatch.setattr(substrate, "block_hash", hanging_canonical_hash)
+        monkeypatch.setattr(substrate, "find_extrinsic", AsyncMock(return_value=inner))
+
+        with pytest.raises(ChainError, match=r"after 4 canonical block-hash RPC attempts"):
+            await asyncio.wait_for(
+                client._executor._resolve_shielded_inner(
+                    outer,
+                    "0xinner",
+                    deadline=11,
+                    wait_for_finalization=True,
+                ),
+                timeout=1,
+            )
+
+        assert calls == 5
+
+    @pytest.mark.asyncio
+    async def test_shielded_inner_finalization_recovers_from_canonical_receipt_rpc_failure(
+        self, client: Client, substrate: FakeSubstrate, monkeypatch
+    ):
+        from unittest.mock import AsyncMock
+
+        from tests.harness.fake_substrate import success_result
+
+        outer = success_result(10)
+        inner = success_result(10)
+        monkeypatch.setattr(substrate, "block_time", AsyncMock(return_value=0))
+        monkeypatch.setattr(substrate, "finalized_block_number", AsyncMock(return_value=10))
+        hashes = AsyncMock(side_effect=["0xold", "0xcanonical"])
+        monkeypatch.setattr(substrate, "block_hash", hashes)
+        receipts = AsyncMock(side_effect=[inner, ConnectionError("receipt unavailable"), inner])
+        monkeypatch.setattr(substrate, "find_extrinsic", receipts)
+
+        result = await client._executor._resolve_shielded_inner(
+            outer,
+            "0xinner",
+            deadline=11,
+            wait_for_finalization=True,
+        )
+
+        assert result.extrinsic_id == inner.extrinsic_id
+        assert receipts.await_count == 3
+
+    @pytest.mark.asyncio
+    async def test_shielded_inner_finalization_bounds_hung_canonical_receipt_rpc(
+        self, client: Client, substrate: FakeSubstrate, monkeypatch
+    ):
+        from unittest.mock import AsyncMock
+
+        from tests.harness.fake_substrate import success_result
+
+        outer = success_result(10)
+        inner = success_result(10)
+        calls = 0
+        never_returns = asyncio.Event()
+
+        async def hanging_canonical_receipt(_extrinsic_hash, _block_hash):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return inner
+            return await never_returns.wait()
+
+        monkeypatch.setattr(substrate, "block_time", AsyncMock(return_value=0))
+        monkeypatch.setattr(substrate, "finalized_block_number", AsyncMock(return_value=10))
+        monkeypatch.setattr(
+            substrate, "block_hash", AsyncMock(side_effect=["0xold", "0xcanonical"])
+        )
+        monkeypatch.setattr(substrate, "find_extrinsic", hanging_canonical_receipt)
+
+        with pytest.raises(ChainError, match=r"after 4 canonical receipt RPC attempts"):
+            await asyncio.wait_for(
+                client._executor._resolve_shielded_inner(
+                    outer,
+                    "0xinner",
+                    deadline=11,
+                    wait_for_finalization=True,
+                ),
+                timeout=1,
+            )
+
+        assert calls == 5
 
     @pytest.mark.asyncio
     async def test_register_subnet_returns_immediate_network_added(
@@ -367,9 +810,9 @@ class TestExecuteFlow:
         signed: list = []
         original_sign = substrate.sign_extrinsic
 
-        async def capture_sign(call, keypair, *, nonce, period):
+        async def capture_sign(call, keypair, **options):
             signed.append(call)
-            return await original_sign(call, keypair, nonce=nonce, period=period)
+            return await original_sign(call, keypair, **options)
 
         monkeypatch.setattr(substrate, "sign_extrinsic", capture_sign)
 
@@ -388,6 +831,67 @@ class TestExecuteFlow:
         )
         outer = substrate.last_call
         assert (outer.module, outer.function) == ("MevShield", "submit_encrypted")
+
+    @pytest.mark.asyncio
+    async def test_submit_shielded_wraps_proxy(
+        self, client: Client, substrate: FakeSubstrate, wallet, monkeypatch
+    ):
+        """Shield encrypts the already-proxied call, not the bare semantic call."""
+        from bittensor.intents.transfer import Transfer
+
+        substrate.mev_key = b"\x01" * 32
+        monkeypatch.setattr(
+            "bittensor.executor._core.encrypt_mlkem768",
+            lambda pubkey, plaintext, include_key_hash=True: b"ciphertext",
+        )
+        signed: list = []
+        original_sign = substrate.sign_extrinsic
+
+        async def capture_sign(call, keypair, **options):
+            signed.append(call)
+            return await original_sign(call, keypair, **options)
+
+        monkeypatch.setattr(substrate, "sign_extrinsic", capture_sign)
+
+        result = await client.submit_shielded(
+            Transfer(dest_ss58=BOB, amount_tao=1.0), wallet, proxy_for=BOB
+        )
+        assert result.success
+        assert result.data.get("shielded") is True
+        assert result.data.get("proxy_for") == BOB
+        assert len(signed) == 1
+        inner = signed[0]
+        assert (inner.module, inner.function) == ("Proxy", "proxy")
+        assert inner.params["real"] == BOB
+        nested = inner.params["call"]
+        assert nested.module == "Balances"
+        outer = substrate.last_call
+        assert (outer.module, outer.function) == ("MevShield", "submit_encrypted")
+
+    @pytest.mark.asyncio
+    async def test_proxy_all_reads_proxied_account_balance(
+        self, client: Client, substrate: FakeSubstrate, wallet
+    ):
+        """``amount=all`` must drain the proxied coldkey, not the delegate."""
+        from bittensor.intents.staking import _ALL_STAKE_FEE_HEADROOM_RAO, AddStake
+
+        treasury_free = 10**10
+        substrate.seed("System", "Account", [BOB], {"data": {"free": treasury_free}})
+        substrate.seed(
+            "System",
+            "Account",
+            [wallet.coldkey.ss58_address],
+            {"data": {"free": 0}},
+        )
+        plan = await client.plan(
+            AddStake(hotkey_ss58=BOB_HOT, netuid=1, amount_tao="all"),
+            wallet,
+            proxy_for=BOB,
+        )
+        assert plan.call.module == "Proxy"
+        inner = plan.call.params["call"]
+        expected = treasury_free - 500 - _ALL_STAKE_FEE_HEADROOM_RAO
+        assert inner.params["amount_staked"] == expected
 
 
 class TestStakingMoneyUnits:
@@ -472,6 +976,17 @@ class TestStakingMoneyUnits:
                 r"move_stake.*'alpha_amount' takes subnet-1 ALPHA.*tagged TAO",
             ),
             (
+                "move_swap_stake",
+                {
+                    "origin_hotkey_ss58": BOB,
+                    "origin_netuid": 1,
+                    "dest_hotkey_ss58": BOB_HOT,
+                    "dest_netuid": 2,
+                    "amount_alpha": Balance.from_tao(1.0),
+                },
+                r"move_stake.*'alpha_amount' takes subnet-1 ALPHA.*tagged TAO",
+            ),
+            (
                 "swap_stake",
                 {
                     "hotkey_ss58": BOB,
@@ -533,7 +1048,17 @@ class TestProportionInputs:
 
     def test_children_accept_fraction_proportions(self):
         intent = build("set_children", {"netuid": 1, "children": [[0.5, BOB]]})
-        assert intent.children == [[round(0.5 * self.U64_MAX), BOB]]
+        assert intent.children == [[self.U64_MAX // 2, BOB]]
+        intent = build("set_children", {"netuid": 1, "children": [[1.0, BOB]]})
+        assert intent.children == [[self.U64_MAX, BOB]]
+
+    @pytest.mark.parametrize(
+        "shares", [[0.5, 0.5], [0.9, 0.1], [0.1] * 5 + [0.5], ["0.45", "0.55"]]
+    )
+    def test_children_shares_summing_to_one_fit(self, shares):
+        children = [[share, f"child{i}"] for i, share in enumerate(shares)]
+        intent = build("set_children", {"netuid": 1, "children": children})
+        assert self.U64_MAX - len(shares) < sum(p for p, _ in intent.children) <= self.U64_MAX
 
     def test_children_accept_raw_shares(self):
         intent = build("set_children", {"netuid": 1, "children": [[2**63, BOB]]})
@@ -548,6 +1073,372 @@ class TestProportionInputs:
         encoded = intent.to_dict()
         rebuilt = build("set_children", {k: v for k, v in encoded.items() if k != "op"})
         assert rebuilt.to_dict() == encoded
+
+
+class TestRootClaimOnUnstake:
+    @staticmethod
+    def _claiming_unstake_intents():
+        return [
+            build(
+                "remove_stake",
+                {
+                    "hotkey_ss58": BOB_HOT,
+                    "netuid": 0,
+                    "amount_alpha": 1.0,
+                    "slippage_protection": False,
+                    "claim": True,
+                },
+            ),
+            build(
+                "remove_stake_limit",
+                {
+                    "hotkey_ss58": BOB_HOT,
+                    "netuid": 0,
+                    "amount_alpha": 1.0,
+                    "limit_price_rao": 1_000_000_000,
+                    "claim": True,
+                },
+            ),
+            build("unstake_all", {"hotkey_ss58": BOB_HOT, "claim": True}),
+            build(
+                "move_stake",
+                {
+                    "origin_hotkey_ss58": BOB_HOT,
+                    "origin_netuid": 0,
+                    "dest_hotkey_ss58": ALICE_HOT,
+                    "dest_netuid": 0,
+                    "amount_alpha": 1.0,
+                    "claim": True,
+                },
+            ),
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("intent", _claiming_unstake_intents())
+    async def test_embedded_claim_enforces_admission_in_plan_and_shielded_submit(
+        self, substrate: FakeSubstrate, wallet, intent
+    ):
+        substrate.seed("System", "Account", [ALICE], {"data": {"free": 10**12}})
+        substrate.seed_map("SubtensorModule", "NetworksAdded", [(0, True)])
+        substrate.seed_runtime("BetaBasketRuntimeApi", "get_basket_payout", 1_000_000)
+        substrate.seed_runtime(
+            "BetaBasketRuntimeApi",
+            "get_validator_basket",
+            [(netuid, 1) for netuid in range(257)],
+        )
+
+        client = Client("local", substrate=substrate)
+        plan = await client.plan(intent, wallet)
+        assert any("257 basket holdings" in block for block in plan.violations)
+
+        with pytest.raises(PolicyError, match="130-unit admission limit"):
+            await client.submit_shielded(intent, wallet)
+        assert not substrate.submissions
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("intent", _claiming_unstake_intents())
+    async def test_embedded_claim_uses_the_admission_limit_of_runtime_495(
+        self, substrate: FakeSubstrate, wallet, intent
+    ):
+        substrate.runtime_spec_version = 495
+        substrate.seed("System", "Account", [ALICE], {"data": {"free": 10**12}})
+        substrate.seed_map("SubtensorModule", "NetworksAdded", [(0, True)])
+        substrate.seed_runtime("BetaBasketRuntimeApi", "get_basket_payout", 1_000_000)
+        # 257 basket holdings and the validator are 258 claim units: the limit of runtime
+        # 495 admits them. The limit of runtime 494 (130 units) does not.
+        substrate.seed_runtime(
+            "BetaBasketRuntimeApi",
+            "get_validator_basket",
+            [(netuid, 1) for netuid in range(257)],
+        )
+
+        client = Client("local", substrate=substrate)
+        plan = await client.plan(intent, wallet)
+        assert not any("admission limit" in block for block in plan.violations)
+
+        substrate.seed_runtime(
+            "BetaBasketRuntimeApi",
+            "get_validator_basket",
+            [(netuid, 1) for netuid in range(258)],
+        )
+        plan = await client.plan(intent, wallet)
+        assert any("258 basket holdings" in block for block in plan.violations)
+
+        with pytest.raises(PolicyError, match="258-unit admission limit"):
+            await client.submit_shielded(intent, wallet)
+        assert not substrate.submissions
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("intent", _claiming_unstake_intents())
+    async def test_claim_then_unstake_refuses_active_root_hold(
+        self, substrate: FakeSubstrate, wallet, intent
+    ):
+        substrate.seed("SubtensorModule", "RootStakeUnlockInterval", [], 100)
+
+        with pytest.raises(BittensorError, match="cannot execute atomically"):
+            await intent.build(substrate, wallet)
+
+    @pytest.mark.asyncio
+    async def test_embedded_claim_proxy_uses_delegate_for_reserve(
+        self, substrate: FakeSubstrate, wallet
+    ):
+        substrate.seed("System", "Account", [ALICE], {"data": {"free": 0}})
+        substrate.seed("System", "Account", [BOB], {"data": {"free": 10**12}})
+        substrate.seed_map("SubtensorModule", "NetworksAdded", [(0, True)])
+        substrate.seed_runtime("BetaBasketRuntimeApi", "get_basket_payout", 1_000_000)
+        substrate.seed_runtime("BetaBasketRuntimeApi", "get_validator_basket", [(0, 1)])
+        intent = build(
+            "remove_stake",
+            {
+                "hotkey_ss58": BOB_HOT,
+                "netuid": 0,
+                "amount_alpha": 1.0,
+                "slippage_protection": False,
+                "claim": True,
+            },
+        )
+
+        plan = await Client("local", substrate=substrate).plan(intent, wallet, proxy_for=BOB)
+
+        assert any("below the reserved claim fee" in block for block in plan.violations)
+
+    """Client-side half of #3008: claim then unstake, whole entitlement only."""
+
+    @pytest.mark.asyncio
+    async def test_claim_batches_claim_then_unstake(self, substrate: FakeSubstrate, wallet):
+        intent = build(
+            "remove_stake",
+            {
+                "hotkey_ss58": BOB_HOT,
+                "netuid": 0,
+                "amount_alpha": 1.0,
+                "slippage_protection": False,
+                "claim": True,
+            },
+        )
+        built = await intent.build(substrate, wallet)
+        module, function, params = built
+        assert (module, function) == ("Utility", "batch_all")
+        claim, unstake = params["calls"]
+        assert (claim.module, claim.function) == ("SubtensorModule", "claim_root_with_hotkey")
+        assert claim.params["hotkey"] == BOB_HOT
+        assert (unstake.module, unstake.function) == ("SubtensorModule", "remove_stake")
+
+    @pytest.mark.asyncio
+    async def test_claim_all_uses_runtime_capped_max_after_claim(
+        self, substrate: FakeSubstrate, wallet
+    ):
+        substrate.seed_runtime(
+            "StakeInfoRuntimeApi",
+            "get_stake_info_for_hotkey_coldkey_netuid",
+            {"stake": 123},
+        )
+        intent = build(
+            "remove_stake",
+            {
+                "hotkey_ss58": BOB_HOT,
+                "netuid": 0,
+                "amount_alpha": "all",
+                "claim": True,
+            },
+        )
+
+        built = await intent.build(substrate, wallet)
+        claim, unstake = built.params["calls"]
+
+        assert (claim.module, claim.function) == ("SubtensorModule", "claim_root_with_hotkey")
+        assert (unstake.module, unstake.function) == ("SubtensorModule", "remove_stake")
+        assert unstake.params["amount_unstaked"] == (1 << 64) - 1
+
+    @pytest.mark.asyncio
+    async def test_move_claim_all_uses_runtime_capped_max_after_claim(
+        self, substrate: FakeSubstrate, wallet
+    ):
+        substrate.seed_runtime(
+            "StakeInfoRuntimeApi",
+            "get_stake_info_for_hotkey_coldkey_netuid",
+            {"stake": 123},
+        )
+        substrate.seed_runtime("BetaBasketRuntimeApi", "get_basket_payout", 0)
+        intent = build(
+            "move_stake",
+            {
+                "origin_hotkey_ss58": BOB_HOT,
+                "origin_netuid": 0,
+                "dest_hotkey_ss58": ALICE_HOT,
+                "dest_netuid": 0,
+                "amount_alpha": "all",
+                "claim": True,
+            },
+        )
+
+        built = await intent.build(substrate, wallet)
+        claim, move = built.params["calls"]
+
+        assert (claim.module, claim.function) == ("SubtensorModule", "claim_root_with_hotkey")
+        assert claim.params["hotkey"] == BOB_HOT
+        assert (move.module, move.function) == ("SubtensorModule", "move_stake")
+        assert move.params["alpha_amount"] == (1 << 64) - 1
+
+    @pytest.mark.asyncio
+    async def test_move_claim_true_is_not_dropped_when_payout_quote_is_zero(
+        self, substrate: FakeSubstrate, wallet
+    ):
+        substrate.seed_runtime(
+            "StakeInfoRuntimeApi",
+            "get_stake_info_for_hotkey_coldkey_netuid",
+            {"stake": 123},
+        )
+        substrate.seed_runtime("BetaBasketRuntimeApi", "get_basket_payout", 0)
+        intent = build(
+            "move_stake",
+            {
+                "origin_hotkey_ss58": BOB_HOT,
+                "origin_netuid": 0,
+                "dest_hotkey_ss58": ALICE_HOT,
+                "dest_netuid": 0,
+                "amount_alpha": 1.0,
+                "claim": True,
+            },
+        )
+
+        built = await intent.build(substrate, wallet)
+        claim, move = built.params["calls"]
+
+        assert (claim.module, claim.function) == ("SubtensorModule", "claim_root_with_hotkey")
+        assert (move.module, move.function) == ("SubtensorModule", "move_stake")
+
+    @pytest.mark.asyncio
+    async def test_limit_claim_all_uses_runtime_capped_plain_unstake(
+        self, substrate: FakeSubstrate, wallet
+    ):
+        substrate.seed_runtime(
+            "StakeInfoRuntimeApi",
+            "get_stake_info_for_hotkey_coldkey_netuid",
+            {"stake": 123},
+        )
+        intent = build(
+            "remove_stake_limit",
+            {
+                "hotkey_ss58": BOB_HOT,
+                "netuid": 0,
+                "amount_alpha": "all",
+                "limit_price_rao": 1_000_000_000,
+                "claim": True,
+            },
+        )
+
+        built = await intent.build(substrate, wallet)
+        _claim, unstake = built.params["calls"]
+
+        assert (unstake.module, unstake.function) == ("SubtensorModule", "remove_stake")
+        assert unstake.params["amount_unstaked"] == (1 << 64) - 1
+
+    @pytest.mark.asyncio
+    async def test_limit_claim_all_preserves_invalid_root_limit_rejection(
+        self, substrate: FakeSubstrate, wallet
+    ):
+        substrate.seed_runtime(
+            "StakeInfoRuntimeApi",
+            "get_stake_info_for_hotkey_coldkey_netuid",
+            {"stake": 123},
+        )
+        intent = build(
+            "remove_stake_limit",
+            {
+                "hotkey_ss58": BOB_HOT,
+                "netuid": 0,
+                "amount_alpha": "all",
+                "limit_price_rao": 1_000_000_001,
+                "claim": True,
+            },
+        )
+
+        with pytest.raises(BittensorError, match=r"\[0, 1000000000\]"):
+            await intent.build(substrate, wallet)
+
+    @pytest.mark.asyncio
+    async def test_limit_claim_all_rejects_negative_root_limit(
+        self, substrate: FakeSubstrate, wallet
+    ):
+        substrate.seed_runtime(
+            "StakeInfoRuntimeApi",
+            "get_stake_info_for_hotkey_coldkey_netuid",
+            {"stake": 123},
+        )
+        intent = build(
+            "remove_stake_limit",
+            {
+                "hotkey_ss58": BOB_HOT,
+                "netuid": 0,
+                "amount_alpha": "all",
+                "limit_price_rao": -1,
+                "claim": True,
+            },
+        )
+
+        with pytest.raises(BittensorError, match=r"\[0, 1000000000\]"):
+            await intent.build(substrate, wallet)
+
+    @pytest.mark.asyncio
+    async def test_limit_claim_all_accepts_zero_root_limit(self, substrate: FakeSubstrate, wallet):
+        substrate.seed_runtime(
+            "StakeInfoRuntimeApi",
+            "get_stake_info_for_hotkey_coldkey_netuid",
+            {"stake": 123},
+        )
+        intent = build(
+            "remove_stake_limit",
+            {
+                "hotkey_ss58": BOB_HOT,
+                "netuid": 0,
+                "amount_alpha": "all",
+                "limit_price_rao": 0,
+                "claim": True,
+            },
+        )
+
+        built = await intent.build(substrate, wallet)
+        _claim, unstake = built.params["calls"]
+        assert (unstake.module, unstake.function) == ("SubtensorModule", "remove_stake")
+
+    @pytest.mark.asyncio
+    async def test_claim_refused_off_root(self, substrate: FakeSubstrate, wallet):
+        intent = build(
+            "remove_stake",
+            {
+                "hotkey_ss58": BOB_HOT,
+                "netuid": 1,
+                "amount_alpha": 1.0,
+                "claim": True,
+            },
+        )
+        with pytest.raises(BittensorError, match="netuid 0"):
+            await intent.build(substrate, wallet)
+
+    @pytest.mark.asyncio
+    async def test_claim_warning_is_not_proportional(self, substrate: FakeSubstrate, wallet):
+        intent = build(
+            "remove_stake",
+            {
+                "hotkey_ss58": BOB_HOT,
+                "netuid": 0,
+                "amount_alpha": 1.0,
+                "claim": True,
+            },
+        )
+        warnings = await intent.warnings(substrate, ALICE)
+        assert any("not a proportional" in warning for warning in warnings)
+
+    @pytest.mark.asyncio
+    async def test_unstake_all_claim_batches(self, substrate: FakeSubstrate, wallet):
+        intent = build("unstake_all", {"hotkey_ss58": BOB_HOT, "claim": True})
+        built = await intent.build(substrate, wallet)
+        module, function, params = built
+        assert (module, function) == ("Utility", "batch_all")
+        claim, unstake = params["calls"]
+        assert (claim.module, claim.function) == ("SubtensorModule", "claim_root_with_hotkey")
+        assert (unstake.module, unstake.function) == ("SubtensorModule", "unstake_all")
 
 
 def test_tools_catalog_matches_registry():
