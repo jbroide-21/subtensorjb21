@@ -167,22 +167,26 @@ impl<T: Config> Pallet<T> {
             (Compact<NetUid>, Compact<AlphaBalance>),
         )> = Vec::new();
         for delegate in <Delegates<T> as IterableStorageMap<T::AccountId, PerU16>>::iter_keys() {
+            let mut cached_delegate_info: Option<DelegateInfo<T::AccountId>> = None;
             // Staked to this delegate, so add to list
-            for (netuid, _) in Self::alpha_iter_prefix((&delegate, &delegatee)) {
+            for (netuid, share) in Self::alpha_iter_prefix((&delegate, &delegatee)) {
                 if !Self::is_hotkey_stake_reportable(netuid, &delegate) {
                     continue;
                 }
-                let delegate_info = Self::get_delegate_by_existing_account(delegate.clone(), true);
-                delegates.push((
-                    delegate_info,
-                    (
-                        netuid.into(),
-                        Self::get_stake_for_hotkey_and_coldkey_on_subnet(
-                            &delegate, &delegatee, netuid,
-                        )
-                        .into(),
-                    ),
-                ));
+                let stake = if Self::alpha_share_is_retired(&delegate, &delegatee, netuid) {
+                    AlphaBalance::ZERO
+                } else {
+                    AlphaBalance::from(
+                        Self::get_alpha_share_pool(delegate.clone(), netuid)
+                            .get_value_from_shares(share),
+                    )
+                };
+                let delegate_info = cached_delegate_info
+                    .get_or_insert_with(|| {
+                        Self::get_delegate_by_existing_account(delegate.clone(), true)
+                    })
+                    .clone();
+                delegates.push((delegate_info, (netuid.into(), stake.into())));
             }
         }
 

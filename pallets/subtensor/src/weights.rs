@@ -150,6 +150,7 @@ pub trait WeightInfo {
 	fn set_coldkey_auto_stake_hotkey() -> Weight;
 	fn claim_root(h: u32, ) -> Weight;
 	fn claim_root_scan(h: u32, ) -> Weight;
+	fn basket_flush_credit(c: u32, ) -> Weight;
 	fn swap_basket(h: u32, ) -> Weight;
 	/// Conservative composition used until reference benchmarking replaces it: one full
 	/// basket sweep and trade, then one single-row trade envelope for each additional leg.
@@ -3394,6 +3395,16 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 			.saturating_add(T::DbWeight::get().reads(6_u64))
 			.saturating_add(T::DbWeight::get().reads((21_u64).saturating_mul(h.into())))
 			.saturating_add(Weight::from_parts(0, 8224).saturating_mul(h.into()))
+	}
+	/// Provisional estimate until reference benchmarking replaces it.
+	fn basket_flush_credit(c: u32, ) -> Weight {
+		Weight::from_parts(200_000_000, 6196)
+			.saturating_add(Weight::from_parts(150_000_000, 0).saturating_mul(c.into()))
+			.saturating_add(T::DbWeight::get().reads(12_u64))
+			.saturating_add(T::DbWeight::get().reads((19_u64).saturating_mul(c.into())))
+			.saturating_add(T::DbWeight::get().writes(6_u64))
+			.saturating_add(T::DbWeight::get().writes((9_u64).saturating_mul(c.into())))
+			.saturating_add(Weight::from_parts(0, 5000).saturating_mul(c.into()))
 	}
 	/// Storage: `SubtensorModule::BasketTradingEnabled` (r:1 w:0)
 	/// Proof: `SubtensorModule::BasketTradingEnabled` (`max_values`: Some(1), `max_size`: None, mode: `Measured`)
@@ -7950,6 +7961,16 @@ impl WeightInfo for () {
 			.saturating_add(RocksDbWeight::get().reads(6_u64))
 			.saturating_add(RocksDbWeight::get().reads((21_u64).saturating_mul(h.into())))
 			.saturating_add(Weight::from_parts(0, 8224).saturating_mul(h.into()))
+	}
+	/// Provisional estimate until reference benchmarking replaces it.
+	fn basket_flush_credit(c: u32, ) -> Weight {
+		Weight::from_parts(200_000_000, 6196)
+			.saturating_add(Weight::from_parts(150_000_000, 0).saturating_mul(c.into()))
+			.saturating_add(RocksDbWeight::get().reads(12_u64))
+			.saturating_add(RocksDbWeight::get().reads((19_u64).saturating_mul(c.into())))
+			.saturating_add(RocksDbWeight::get().writes(6_u64))
+			.saturating_add(RocksDbWeight::get().writes((9_u64).saturating_mul(c.into())))
+			.saturating_add(Weight::from_parts(0, 5000).saturating_mul(c.into()))
 	}
 	/// Storage: `SubtensorModule::BasketTradingEnabled` (r:1 w:0)
 	/// Proof: `SubtensorModule::BasketTradingEnabled` (`max_values`: Some(1), `max_size`: None, mode: `Measured`)

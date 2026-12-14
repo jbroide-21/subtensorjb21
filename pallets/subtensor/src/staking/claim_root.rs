@@ -126,12 +126,15 @@ impl<T: Config> Pallet<T> {
     pub fn get_basket_holdings(hotkey: &T::AccountId) -> Vec<(NetUid, AlphaBalance)> {
         let escrow = Self::get_beta_escrow_account_id();
         Self::alpha_iter_prefix((hotkey, &escrow))
-            .map(|(netuid, _)| {
-                let alpha =
-                    Self::get_stake_for_hotkey_and_coldkey_on_subnet(hotkey, &escrow, netuid);
-                (netuid, alpha)
+            .filter_map(|(netuid, share)| {
+                if Self::alpha_share_is_retired(hotkey, &escrow, netuid) {
+                    return None;
+                }
+                let alpha = AlphaBalance::from(
+                    Self::get_alpha_share_pool(hotkey.clone(), netuid).get_value_from_shares(share),
+                );
+                (!alpha.is_zero()).then_some((netuid, alpha))
             })
-            .filter(|(_, alpha)| !alpha.is_zero())
             .collect()
     }
 
@@ -339,9 +342,17 @@ impl<T: Config> Pallet<T> {
         hotkey: &T::AccountId,
         coldkey: &T::AccountId,
         tao: u64,
+        holdings_before: &[(NetUid, AlphaBalance)],
     ) -> Result<(u64, u64, Vec<(NetUid, AlphaBalance, u64)>), DispatchError> {
         let escrow = Self::get_beta_escrow_account_id();
-        let valued_holdings = Self::try_valued_basket_holdings(hotkey)?;
+        let valued_holdings: Vec<(NetUid, AlphaBalance, u64)> = holdings_before
+            .iter()
+            .map(|&(netuid, alpha)| {
+                let value =
+                    Self::try_realizable_tao_for_alpha(netuid, alpha.to_u64())?.unwrap_or(0);
+                Ok((netuid, alpha, value))
+            })
+            .collect::<Result<_, DispatchError>>()?;
         let nav_before: u64 = valued_holdings
             .iter()
             .fold(0u64, |nav, (_, _, value)| nav.saturating_add(*value));
@@ -529,7 +540,7 @@ impl<T: Config> Pallet<T> {
         // Deploy the staker's TAO across the basket by its current holdings. Price the
         // result by its ΔNAV, then apply the per-holding quantity bound below.
         let (nav_before, value_added, valued_before) =
-            Self::deploy_tao_into_basket(hotkey, coldkey, tao.to_u64())?;
+            Self::deploy_tao_into_basket(hotkey, coldkey, tao.to_u64(), holdings_before)?;
 
         let nav_priced_shares: u64 =
             Self::basket_shares_for_value(value_added, nav_before, shares_outstanding);
@@ -760,16 +771,21 @@ impl<T: Config> Pallet<T> {
         // A claim can never redeem more than the outstanding fund.
         let owed_shares = owed_shares.min(shares_total);
 
-        // Consolidate dust holdings first, outside the redemption transaction, so the
-        // cleanup sticks regardless of how the claim itself resolves.
-        outcome.swept = Self::consolidate_dust_basket_holdings(hotkey);
+        let escrow = Self::get_beta_escrow_account_id();
 
-        // Count the rows before valuing them: a valuation that fails mid-way (an unknown
-        // swap error on one pool) still scanned every row up to it, and the refund on that
-        // failure must charge the scan, not report zero rows.
-        let holdings = Self::get_basket_holdings(hotkey);
-        outcome.rows = outcome.rows.saturating_add(holdings.len() as u32);
-        let valued_holdings = Self::plan_basket_claim_rows(holdings, owed_shares, shares_total)?;
+        // Consolidate dust holdings outside the redemption transaction so the cleanup sticks
+        // regardless of how the claim itself resolves, reusing the same scan and quotes for
+        // claim planning below.
+        let (swept, surviving, first_err) =
+            Self::consolidate_dust_and_value_holdings(hotkey, &escrow);
+        outcome.swept = swept;
+        // Count the rows before returning any valuation error: a valuation that fails mid-way
+        // still scanned every row, so the refund on failure charges the scan.
+        outcome.rows = outcome.rows.saturating_add(surviving.len() as u32);
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        let valued_holdings = Self::plan_basket_claim_valued(surviving, owed_shares, shares_total);
 
         let has_terminal_garbage = valued_holdings.iter().any(|row| row.terminal_garbage);
         let dust_rows: u32 = valued_holdings.iter().filter(|row| row.dust).count() as u32;
@@ -810,8 +826,6 @@ impl<T: Config> Pallet<T> {
             return Ok(());
         }
 
-        let escrow = Self::get_beta_escrow_account_id();
-
         // Redeemed slots are counted outside the transaction: a rolled-back redemption
         // still executed its swaps, so the work is charged either way.
         let realized = &mut outcome.realized;
@@ -823,6 +837,7 @@ impl<T: Config> Pallet<T> {
             let mut claimant_swapped_tao: u64 = 0;
             let mut retained_swapped_tao: u64 = 0;
             let mut written_off: u32 = 0;
+            let mut root_subnet_account: Option<T::AccountId> = None;
 
             for ValuedHolding {
                 netuid,
@@ -891,7 +906,11 @@ impl<T: Config> Pallet<T> {
                 }
 
                 // Sell the slice to TAO.
-                let tao = match Self::sell_basket_alpha_for_root_tao(*netuid, take.into()) {
+                let tao = match Self::sell_basket_alpha_for_root_tao_cached(
+                    *netuid,
+                    take.into(),
+                    &mut root_subnet_account,
+                ) {
                     Ok(tao) => tao,
                     Err(err)
                         if T::SwapInterface::classify_failure(&err)
@@ -912,11 +931,11 @@ impl<T: Config> Pallet<T> {
                     Err(err) => return TransactionOutcome::Rollback(Err(err)),
                 };
 
-                // Record root sell (reduces protocol cost) and the fund's extraction.
+                // Record root sell (reduces protocol cost) and debit the already-settled sell allowance.
                 SubnetRootSellTao::<T>::mutate(*netuid, |total| {
                     *total = total.saturating_add(tao);
                 });
-                Self::record_basket_extraction(hotkey, *netuid, tao);
+                Self::debit_basket_sell_allowance(hotkey, *netuid, tao);
 
                 // Shares are minted and quoted against full-liquidation NAV. Selling a raw
                 // alpha fraction on a concave AMM curve realizes more than the same NAV
@@ -1061,14 +1080,30 @@ impl<T: Config> Pallet<T> {
         owed_shares: u64,
         shares_total: u64,
     ) -> Result<Vec<ValuedHolding>, DispatchError> {
-        let mut valued_holdings: Vec<ValuedHolding> = Vec::new();
-        let mut anchored_nav: u64 = 0;
+        let mut valued = Vec::with_capacity(holdings.len());
         for (netuid, alpha) in holdings {
             let (value, terminal_garbage) =
                 match Self::try_realizable_tao_for_alpha(netuid, alpha.to_u64())? {
                     Some(value) => (value, false),
                     None => (0, true),
                 };
+            valued.push((netuid, alpha, value, terminal_garbage));
+        }
+        Ok(Self::plan_basket_claim_valued(
+            valued,
+            owed_shares,
+            shares_total,
+        ))
+    }
+
+    fn plan_basket_claim_valued(
+        valued: Vec<(NetUid, AlphaBalance, u64, bool)>,
+        owed_shares: u64,
+        shares_total: u64,
+    ) -> Vec<ValuedHolding> {
+        let mut valued_holdings: Vec<ValuedHolding> = Vec::with_capacity(valued.len());
+        let mut anchored_nav: u64 = 0;
+        for (netuid, alpha, value, terminal_garbage) in valued {
             let anchored = Self::anchored_basket_holding_value(netuid, alpha.to_u64(), value);
             anchored_nav = anchored_nav.saturating_add(anchored);
             valued_holdings.push(ValuedHolding {
@@ -1097,7 +1132,7 @@ impl<T: Config> Pallet<T> {
                     );
             }
         }
-        Ok(valued_holdings)
+        valued_holdings
     }
 
     /// The anchored mark of `alpha` on `netuid` given its `realizable` quote:
@@ -1188,38 +1223,93 @@ impl<T: Config> Pallet<T> {
         if threshold == 0 {
             return 0;
         }
-
         let escrow = Self::get_beta_escrow_account_id();
+        Self::consolidate_dust_and_value_holdings(hotkey, &escrow).0
+    }
+
+    /// Single-pass dust consolidation and realizable valuation for a fund's holdings.
+    /// Each dust sweep commits immediately via [`Self::convert_basket_holding_to_root_known`];
+    /// surviving holdings retain their already-computed quotes so claim planning never scans
+    /// or simulates the basket a second time.
+    fn consolidate_dust_and_value_holdings(
+        hotkey: &T::AccountId,
+        escrow: &T::AccountId,
+    ) -> (
+        u32,
+        Vec<(NetUid, AlphaBalance, u64, bool)>,
+        Option<DispatchError>,
+    ) {
+        let threshold: u64 =
+            RootClaimableThreshold::<T>::get(NetUid::ROOT).saturating_to_num::<u64>();
+        let holdings = Self::get_basket_holdings(hotkey);
         let mut swept: u32 = 0;
-        for (netuid, alpha) in Self::get_basket_holdings(hotkey) {
+        let mut surviving: Vec<(NetUid, AlphaBalance, u64, bool)> =
+            Vec::with_capacity(holdings.len());
+        let mut first_err: Option<DispatchError> = None;
+
+        for (netuid, alpha) in holdings {
             if netuid.is_root() {
+                surviving.push((netuid, alpha, alpha.to_u64(), false));
+                continue;
+            }
+            if threshold == 0 && first_err.is_some() {
+                surviving.push((netuid, alpha, 0, false));
                 continue;
             }
             match Self::try_realizable_tao_for_alpha(netuid, alpha.to_u64()) {
-                Ok(Some(value)) if value < threshold => {
+                Ok(Some(value)) if threshold > 0 && value < threshold => {
                     // Dust consolidation is exempt from the inflation-matched sell cap:
                     // proceeds stay in the fund's root cash slot (fund hygiene), and the
                     // amounts are below the claim threshold by definition.
-                    if Self::convert_basket_holding_to_root(hotkey, &escrow, netuid) {
+                    if Self::convert_basket_holding_to_root_known(
+                        hotkey, escrow, netuid, alpha, false,
+                    ) {
                         swept = swept.saturating_add(1);
+                    } else {
+                        surviving.push((netuid, alpha, value, false));
                     }
                 }
                 // A terminally shallow pool cannot recover merely by retrying this sell.
                 // Convert the row through the same explicit write-off path used by claims.
-                Ok(None) => {
-                    if Self::convert_basket_holding_to_root(hotkey, &escrow, netuid) {
+                Ok(None) if threshold > 0 => {
+                    if Self::convert_basket_holding_to_root_known(
+                        hotkey, escrow, netuid, alpha, true,
+                    ) {
                         swept = swept.saturating_add(1);
+                    } else {
+                        surviving.push((netuid, alpha, 0, true));
                     }
                 }
-                Ok(Some(_)) => {}
+                Ok(Some(value)) => surviving.push((netuid, alpha, value, false)),
+                Ok(None) => surviving.push((netuid, alpha, 0, true)),
                 Err(err) => {
                     // Unknown failures remain retryable: do not silently value or delete the
                     // holding as zero.
-                    log::warn!("Error valuing basket holding for dust conversion: {err:?}");
+                    if threshold > 0 {
+                        log::warn!("Error valuing basket holding for dust conversion: {err:?}");
+                    }
+                    surviving.push((netuid, alpha, 0, false));
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
                 }
             }
         }
-        swept
+
+        if swept > 0 {
+            let root_alpha =
+                Self::get_stake_for_hotkey_and_coldkey_on_subnet(hotkey, escrow, NetUid::ROOT);
+            if !root_alpha.is_zero() {
+                if let Some(entry) = surviving.iter_mut().find(|(n, _, _, _)| n.is_root()) {
+                    entry.1 = root_alpha;
+                    entry.2 = root_alpha.to_u64();
+                } else {
+                    surviving.push((NetUid::ROOT, root_alpha, root_alpha.to_u64(), false));
+                }
+            }
+        }
+
+        (swept, surviving, first_err)
     }
 
     /// Fixed admission budget for a coldkey-wide claim.
@@ -1238,17 +1328,11 @@ impl<T: Config> Pallet<T> {
     /// Weight of a claim over `units` hotkeys-plus-holdings (full claim work plus scan-only
     /// work for every unit) that flushes `flush` queued-deposit work first.
     pub fn root_claim_weight_for_work(units: u32, flush: BasketFlushWork) -> Weight {
-        <T as crate::pallet::Config>::WeightInfo::claim_root(
-            units.saturating_add(u32::try_from(flush.rows).unwrap_or(u32::MAX)),
-        )
-        .saturating_add(<T as crate::pallet::Config>::WeightInfo::claim_root_scan(
-            units,
-        ))
-        // Credit-row writes are already represented by the combined claim_root units.
-        .saturating_add(Self::basket_flush_weight(BasketFlushWork::new(
-            flush.quotes,
-            0,
-        )))
+        <T as crate::pallet::Config>::WeightInfo::claim_root(units)
+            .saturating_add(<T as crate::pallet::Config>::WeightInfo::claim_root_scan(
+                units,
+            ))
+            .saturating_add(Self::basket_flush_weight(flush))
     }
 
     /// Holdings and pending credits have independent bounded allowances. A full
@@ -1357,18 +1441,23 @@ impl<T: Config> Pallet<T> {
     ///   sweep, two for each credit deposited, and the baseline sweep. That is at most
     ///   `4 × queued + 2 × units`, and zero when nothing is queued.
     pub fn root_claim_hotkey_weight_for_work(units: u32, queued: u32) -> Weight {
-        let queued = u64::from(queued);
-        let quotes = if queued == 0 {
+        let queued_u64 = u64::from(queued);
+        let quotes = if queued_u64 == 0 {
             0
         } else {
-            queued
+            queued_u64
                 .saturating_mul(4)
                 .saturating_add(u64::from(units).saturating_mul(2))
         };
-        Self::root_claim_weight_for_work(
-            units,
-            BasketFlushWork::new(quotes, queued.saturating_mul(2)),
-        )
+        // Deferred credits can be attempted during flush (`basket_flush_credit`) and then sold
+        // directly by the claimant (`claim_root`). Deferred rows cancel out of `scanned`.
+        <T as crate::pallet::Config>::WeightInfo::claim_root(units.saturating_add(queued))
+            .saturating_add(<T as crate::pallet::Config>::WeightInfo::claim_root_scan(
+                units,
+            ))
+            .saturating_add(Self::basket_flush_weight(BasketFlushWork::new(
+                quotes, queued_u64,
+            )))
     }
 
     /// Storage work that sizes a single-hotkey claim: the counts of the fund, and the
@@ -1631,16 +1720,11 @@ impl<T: Config> Pallet<T> {
             .max(selection_scanned)
             .max(1);
         let scanned = outcome.rows.saturating_sub(outcome.realized);
-        <T as crate::pallet::Config>::WeightInfo::claim_root(
-            active.saturating_add(u32::try_from(outcome.flush.rows).unwrap_or(u32::MAX)),
-        )
-        .saturating_add(<T as crate::pallet::Config>::WeightInfo::claim_root_scan(
-            scanned,
-        ))
-        .saturating_add(Self::basket_flush_weight(BasketFlushWork::new(
-            outcome.flush.quotes,
-            0,
-        )))
+        <T as crate::pallet::Config>::WeightInfo::claim_root(active)
+            .saturating_add(<T as crate::pallet::Config>::WeightInfo::claim_root_scan(
+                scanned,
+            ))
+            .saturating_add(Self::basket_flush_weight(outcome.flush))
     }
 
     /// Weight of a claim's admission scan, charged on top of the work done when an admitted
@@ -2183,10 +2267,25 @@ impl<T: Config> Pallet<T> {
                 }
             };
 
+        Self::convert_basket_holding_to_root_known(
+            hotkey,
+            escrow,
+            netuid,
+            holding_alpha,
+            terminal_garbage,
+        )
+    }
+
+    fn convert_basket_holding_to_root_known(
+        hotkey: &T::AccountId,
+        escrow: &T::AccountId,
+        netuid: NetUid,
+        holding_alpha: AlphaBalance,
+        terminal_garbage: bool,
+    ) -> bool {
         with_transaction(|| {
-            // Settle + shrink live total before the escrow debit (dust / dissolution).
-            Self::note_basket_holding_decrease(hotkey, netuid, holding_alpha.to_u64());
-            // Drop banked allowance / R_last / live watermark so netuid reuse starts clean.
+            // Drop banked allowance / R_last / live watermark and decrement SubnetBasketLiveAlpha
+            // so netuid reuse starts clean.
             Self::clear_basket_sell_cap_for_fund(hotkey, netuid);
             Self::decrease_stake_for_hotkey_and_coldkey_on_subnet(
                 hotkey,
@@ -2265,13 +2364,27 @@ impl<T: Config> Pallet<T> {
         netuid: NetUid,
         alpha: AlphaBalance,
     ) -> Result<TaoBalance, DispatchError> {
+        let mut cached_root_account = None;
+        Self::sell_basket_alpha_for_root_tao_cached(netuid, alpha, &mut cached_root_account)
+    }
+
+    fn sell_basket_alpha_for_root_tao_cached(
+        netuid: NetUid,
+        alpha: AlphaBalance,
+        cached_root_account: &mut Option<T::AccountId>,
+    ) -> Result<TaoBalance, DispatchError> {
         let tao = Self::swap_basket_alpha_for_tao_chunks(netuid, alpha)
             .inspect_err(|err| log::warn!("Unable to swap basket alpha for TAO: {err:?}"))?;
 
-        let root_subnet_account_id =
-            Self::get_subnet_account_id(NetUid::ROOT).ok_or(Error::<T>::RootNetworkDoesNotExist)?;
+        let root_subnet_account_id = match cached_root_account {
+            Some(account) => account,
+            None => cached_root_account.insert(
+                Self::get_subnet_account_id(NetUid::ROOT)
+                    .ok_or(Error::<T>::RootNetworkDoesNotExist)?,
+            ),
+        };
 
-        Self::transfer_tao_from_subnet(netuid, &root_subnet_account_id, tao.into())
+        Self::transfer_tao_from_subnet(netuid, root_subnet_account_id, tao.into())
             .inspect_err(|err| log::error!("Error transferring basket TAO from subnet: {err:?}"))?;
 
         Self::record_protocol_outflow(netuid, tao);
@@ -2286,27 +2399,43 @@ impl<T: Config> Pallet<T> {
         netuid: NetUid,
         alpha: AlphaBalance,
     ) -> Result<TaoBalance, DispatchError> {
+        if alpha.is_zero() {
+            return Ok(TaoBalance::ZERO);
+        }
+        if SubnetMechanism::<T>::get(netuid) != 1 {
+            return Self::swap_alpha_for_tao(
+                netuid,
+                alpha,
+                T::SwapInterface::min_price::<TaoBalance>(),
+                true,
+            )
+            .map(|out| out.amount_paid_out);
+        }
+
+        // Single-chunk fast path (ordinary swaps): `swap_alpha_for_tao` mutates no storage
+        // before `SwapInterface::swap` succeeds, so no nested transaction overlay is needed.
+        let first_max = T::SwapInterface::max_swap_input::<GetTaoForAlpha<T>>(netuid).to_u64();
+        if first_max == 0 || alpha.to_u64() <= first_max {
+            let out = Self::swap_alpha_for_tao(
+                netuid,
+                alpha,
+                T::SwapInterface::min_price::<TaoBalance>(),
+                true,
+            )?;
+            let consumed = out
+                .amount_paid_in
+                .to_u64()
+                .saturating_add(out.fee_paid.to_u64());
+            ensure!(consumed > 0, Error::<T>::AmountTooLow);
+            return Ok(out.amount_paid_out);
+        }
+
         with_transaction(|| {
             let result = (|| {
-                if alpha.is_zero() {
-                    return Ok(TaoBalance::ZERO);
-                }
-                if SubnetMechanism::<T>::get(netuid) != 1 {
-                    return Self::swap_alpha_for_tao(
-                        netuid,
-                        alpha,
-                        T::SwapInterface::min_price::<TaoBalance>(),
-                        true,
-                    )
-                    .map(|out| out.amount_paid_out);
-                }
-
                 let mut remaining = alpha.to_u64();
                 let mut total_tao = 0u64;
+                let mut maximum = first_max;
                 while remaining > 0 {
-                    let maximum =
-                        T::SwapInterface::max_swap_input::<GetTaoForAlpha<T>>(netuid).to_u64();
-                    // Let the engine return its concrete failure when the input reserve is zero.
                     let chunk = if maximum == 0 {
                         remaining
                     } else {
@@ -2325,6 +2454,10 @@ impl<T: Config> Pallet<T> {
                     ensure!(consumed > 0, Error::<T>::AmountTooLow);
                     remaining = remaining.saturating_sub(consumed);
                     total_tao = total_tao.saturating_add(out.amount_paid_out.to_u64());
+                    if remaining > 0 {
+                        maximum =
+                            T::SwapInterface::max_swap_input::<GetTaoForAlpha<T>>(netuid).to_u64();
+                    }
                 }
                 Ok(total_tao.into())
             })();

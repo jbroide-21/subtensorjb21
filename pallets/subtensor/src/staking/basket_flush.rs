@@ -19,6 +19,7 @@ use frame_support::weights::Weight;
 use pallet_alpha_assets::AlphaAssetsInterface;
 use safe_math::FixedExt;
 use sp_runtime::DispatchError;
+use sp_std::collections::btree_map::BTreeMap;
 use substrate_fixed::types::U64F64;
 use subtensor_swap_interface::SwapHandler;
 
@@ -139,9 +140,8 @@ impl<T: Config> Pallet<T> {
     /// stability check: existence, mechanism, fast price, and the swap price's mechanism,
     /// two reserves and balancer. The number of checks is bounded
     /// by the admitted holding rows plus executed credit rows, not every quote (the same rows
-    /// are quoted repeatedly). Executed rows — stake and queue writes each — are priced like
-    /// redeemed `claim_root` rows, the benchmarked figure for one swap-and-write row (an upper
-    /// bound: an in-place credit swaps nothing). Zero when nothing was queued.
+    /// are quoted repeatedly). Executed rows — in-place stake and queue writes without swaps —
+    /// are priced by [`WeightInfo::basket_flush_credit`]. Zero when nothing was queued.
     pub fn basket_flush_weight(work: BasketFlushWork) -> Weight {
         let quotes = if work.quotes == 0 {
             Weight::zero()
@@ -153,7 +153,7 @@ impl<T: Config> Pallet<T> {
         let rows = if work.rows == 0 {
             Weight::zero()
         } else {
-            <T as crate::pallet::Config>::WeightInfo::claim_root(
+            <T as crate::pallet::Config>::WeightInfo::basket_flush_credit(
                 u32::try_from(work.rows).unwrap_or(u32::MAX),
             )
         };
@@ -523,17 +523,22 @@ impl<T: Config> Pallet<T> {
         // Approximate work executed, charged whether the deposit commits or rolls back (the
         // quotes ran either way): one NAV sweep plus two quotes per origin, and one in-place
         // credit row per origin.
-        let holdings = Self::get_basket_holdings(hotkey).len() as u64;
+        let holdings = Self::get_basket_holdings(hotkey);
         let credits = batch.len() as u64;
-        let work =
-            BasketFlushWork::new(holdings.saturating_add(credits.saturating_mul(2)), credits);
+        let work = BasketFlushWork::new(
+            (holdings.len() as u64).saturating_add(credits.saturating_mul(2)),
+            credits,
+        );
 
         let outcome = with_transaction(|| {
             match Self::try_accumulate_root_alpha_batch(
                 hotkey,
+                &escrow,
+                &holdings,
                 batch,
                 total_root.to_u64(),
                 escrow_root.to_u64(),
+                deferred,
             ) {
                 Ok(()) => TransactionOutcome::Commit(Ok(())),
                 Err(err) => TransactionOutcome::Rollback(Err(err)),
@@ -647,22 +652,25 @@ impl<T: Config> Pallet<T> {
     /// share holders are never diluted by an over-marked deposit.
     fn try_accumulate_root_alpha_batch(
         hotkey: &T::AccountId,
+        escrow: &T::AccountId,
+        holdings: &[(NetUid, AlphaBalance)],
         batch: &[(NetUid, AlphaBalance)],
         total_root: u64,
         escrow_root: u64,
+        deferred: bool,
     ) -> DispatchResult {
-        let escrow = Self::get_beta_escrow_account_id();
         let mut nav_before = 0u64;
         let mut reference_nav = 0u128;
-        for (netuid, _, value) in Self::try_valued_basket_holdings(hotkey)? {
+        let mut pre_credit: BTreeMap<NetUid, (u64, Option<u64>)> = BTreeMap::new();
+        for &(netuid, alpha) in holdings {
+            let quoted = Self::try_realizable_tao_for_alpha(netuid, alpha.to_u64())?;
+            let value = quoted.unwrap_or(0);
+            pre_credit.insert(netuid, (alpha.to_u64(), quoted));
             nav_before = nav_before.saturating_add(value);
             reference_nav = reference_nav
                 .checked_add(Self::basket_dividend_reference_value(netuid, value, false)?)
                 .ok_or(sp_runtime::ArithmeticError::Overflow)?;
         }
-        let deferred = DeferredBasketRates::<T>::iter_prefix(hotkey)
-            .next()
-            .is_some();
 
         // Each credit's accumulation and admission are isolated. Deferred origins may
         // belong to different historical claimant groups, so each must independently
@@ -676,12 +684,18 @@ impl<T: Config> Pallet<T> {
             if root_alpha.is_zero() {
                 continue;
             }
+            let (held_before, origin_before) = pre_credit
+                .get(origin_netuid)
+                .copied()
+                .unwrap_or((0, Some(0)));
             let delta = Self::isolate_basket_credit(hotkey, *origin_netuid, *root_alpha, || {
                 let Some(delta) = Self::try_accumulate_basket_credit(
                     hotkey,
-                    &escrow,
+                    escrow,
                     *origin_netuid,
                     *root_alpha,
+                    held_before,
+                    origin_before,
                 )?
                 else {
                     return Ok(None);
@@ -780,12 +794,10 @@ impl<T: Config> Pallet<T> {
         escrow: &T::AccountId,
         origin_netuid: NetUid,
         root_alpha: AlphaBalance,
+        held_before: u64,
+        origin_before: Option<u64>,
     ) -> Result<Option<u64>, DispatchError> {
-        let held_before: u64 =
-            Self::get_stake_for_hotkey_and_coldkey_on_subnet(hotkey, escrow, origin_netuid)
-                .to_u64();
-        let Some(origin_before) = Self::try_realizable_tao_for_alpha(origin_netuid, held_before)?
-        else {
+        let Some(origin_before) = origin_before else {
             // Do not add fresh dividends to a holding which is already terminally
             // untradeable. The credit has not been assigned to a staker yet, so recycle it
             // rather than manufacturing shares with a zero mark.

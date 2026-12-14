@@ -78,7 +78,9 @@ impl<T: Config> Pallet<T> {
         let r = SubnetBasketSellRate::<T>::get(netuid);
         let r_last = BasketSellRateLast::<T>::get(hotkey, netuid);
         if r <= r_last {
-            BasketSellRateLast::<T>::insert(hotkey, netuid, r);
+            if r < r_last {
+                BasketSellRateLast::<T>::insert(hotkey, netuid, r);
+            }
             return;
         }
         let live = BasketLiveAlpha::<T>::get(hotkey, netuid);
@@ -195,12 +197,14 @@ impl<T: Config> Pallet<T> {
             return;
         }
         Self::settle_basket_sell_allowance(hotkey, netuid);
-        BasketLiveAlpha::<T>::mutate(hotkey, netuid, |live| {
-            *live = live.saturating_sub(alpha);
+        BasketLiveAlpha::<T>::mutate_exists(hotkey, netuid, |maybe_live| {
+            if let Some(live) = maybe_live {
+                *live = live.saturating_sub(alpha);
+                if *live == 0 {
+                    *maybe_live = None;
+                }
+            }
         });
-        if BasketLiveAlpha::<T>::get(hotkey, netuid) == 0 {
-            BasketLiveAlpha::<T>::remove(hotkey, netuid);
-        }
         SubnetBasketLiveAlpha::<T>::mutate(netuid, |total| {
             *total = total.saturating_sub(alpha);
         });
@@ -224,6 +228,25 @@ impl<T: Config> Pallet<T> {
         }
     }
 
+    /// Subtract realized TAO from an already-settled banked sell allowance.
+    pub(crate) fn debit_basket_sell_allowance(
+        hotkey: &T::AccountId,
+        netuid: NetUid,
+        tao: TaoBalance,
+    ) {
+        if netuid.is_root() || tao.is_zero() {
+            return;
+        }
+        BasketSellAllowance::<T>::mutate_exists(hotkey, netuid, |maybe_allowance| {
+            if let Some(allowance) = maybe_allowance {
+                *allowance = allowance.saturating_sub(tao);
+                if allowance.is_zero() {
+                    *maybe_allowance = None;
+                }
+            }
+        });
+    }
+
     /// Subtract realized TAO from the fund's banked sell allowance (after settle).
     ///
     /// Used for both `swap_basket` sells and uncapped staker claims so a claim cannot
@@ -233,9 +256,7 @@ impl<T: Config> Pallet<T> {
             return;
         }
         Self::settle_basket_sell_allowance(hotkey, netuid);
-        BasketSellAllowance::<T>::mutate(hotkey, netuid, |allowance| {
-            *allowance = allowance.saturating_sub(tao);
-        });
+        Self::debit_basket_sell_allowance(hotkey, netuid, tao);
     }
 
     /// Refuse a `swap_basket` sell when the requested alpha's estimated TAO exceeds the

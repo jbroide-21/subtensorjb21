@@ -2642,6 +2642,60 @@ mod pallet_benchmarks {
     }
 
     #[benchmark]
+    fn basket_flush_credit(c: Linear<1, { crate::MAX_ROOT_CLAIM_WORK }>) {
+        // In-place flush of `c` queued dividend credits on distinct subnets: settles
+        // sell-cap allowance, credits escrow stake, removes pending rows, and mints shares
+        // without executing any swap.
+        let coldkey: T::AccountId = whitelisted_caller();
+        let hotkey: T::AccountId = account("flush_credit_hot", 0, 1);
+        let escrow = Subtensor::<T>::get_beta_escrow_account_id();
+
+        Subtensor::<T>::init_new_network(NetUid::ROOT, 1);
+        Uids::<T>::insert(NetUid::ROOT, &hotkey, 0u16);
+        RootClaimableThreshold::<T>::insert(NetUid::ROOT, I96F32::from_num(0));
+        Subtensor::<T>::increase_stake_for_hotkey_and_coldkey_on_subnet(
+            &hotkey,
+            &coldkey,
+            NetUid::ROOT,
+            AlphaBalance::from(1_000_000_000_u64),
+        );
+        BasketShares::<T>::insert(&hotkey, 1_000_000_000_u64);
+
+        let reserve_tao = TaoBalance::from(100_000_000_000_000_u64);
+        let reserve_alpha = AlphaBalance::from(100_000_000_000_000_u64);
+        let holding = AlphaBalance::from(1_000_000_000_u64);
+        let credit = AlphaBalance::from(10_000_000_u64);
+        for i in 0..c {
+            let netuid = NetUid::from((i + 1) as u16);
+            Subtensor::<T>::init_new_network(netuid, 1);
+            SubnetMechanism::<T>::insert(netuid, 1);
+            SubtokenEnabled::<T>::insert(netuid, true);
+            set_reserves::<T>(netuid, reserve_tao, reserve_alpha);
+            SubnetFastMovingPrice::<T>::insert(netuid, U64F64::from_num(1));
+            Subtensor::<T>::increase_stake_for_hotkey_and_coldkey_on_subnet(
+                &hotkey, &escrow, netuid, holding,
+            );
+            Subtensor::<T>::increase_basket_sell_basis(&hotkey, netuid, holding.to_u64());
+            SubnetAlphaOut::<T>::mutate(netuid, |alpha| {
+                *alpha = alpha.saturating_add(credit);
+            });
+            Subtensor::<T>::enqueue_basket_deposit(&hotkey, netuid, credit);
+            // Accrue emission after live alpha exists so settlement writes allowance and R_last.
+            Subtensor::<T>::accrue_subnet_cumulative_tao_emission(netuid, reserve_tao);
+        }
+
+        #[block]
+        {
+            let (work, _, completed) = Subtensor::<T>::flush_basket_deposits_for_hotkey(&hotkey);
+            assert!(completed, "flush benchmark must settle all queued credits");
+            assert_eq!(work.rows, u64::from(c));
+        }
+
+        assert_eq!(PendingBasketDeposits::<T>::iter_prefix(&hotkey).count(), 0);
+        assert!(BasketShares::<T>::get(&hotkey) > 1_000_000_000_u64);
+    }
+
+    #[benchmark]
     fn sudo_set_root_claim_threshold() {
         #[extrinsic_call]
         _(RawOrigin::Root, NetUid::ROOT, 100);

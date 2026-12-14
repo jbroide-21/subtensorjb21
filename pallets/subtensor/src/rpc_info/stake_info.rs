@@ -52,42 +52,59 @@ impl<T: Config> Pallet<T> {
         if coldkeys.is_empty() {
             return Vec::new(); // No coldkeys to check
         }
-        let netuids = Self::get_all_reportable_subnet_netuids();
-        let mut stake_info: Vec<(T::AccountId, Vec<StakeInfo<T::AccountId>>)> = Vec::new();
-        for coldkey_i in coldkeys.clone().iter() {
+        let netuid_rank: BTreeMap<NetUid, usize> = Self::get_all_reportable_subnet_netuids()
+            .into_iter()
+            .enumerate()
+            .map(|(idx, netuid)| (netuid, idx))
+            .collect();
+        let mut stake_info: Vec<(T::AccountId, Vec<StakeInfo<T::AccountId>>)> =
+            Vec::with_capacity(coldkeys.len());
+        for coldkey_i in coldkeys {
             // Get all hotkeys associated with this coldkey.
-            let staking_hotkeys = StakingHotkeys::<T>::get(coldkey_i.clone());
-            let mut stake_info_for_coldkey: Vec<StakeInfo<T::AccountId>> = Vec::new();
-            for netuid_i in netuids.clone().iter() {
-                for hotkey_i in staking_hotkeys.clone().iter() {
-                    if !Self::is_hotkey_stake_reportable(*netuid_i, hotkey_i) {
+            let staking_hotkeys = StakingHotkeys::<T>::get(&coldkey_i);
+            let mut entries: Vec<((usize, usize), StakeInfo<T::AccountId>)> = Vec::new();
+            for (hotkey_idx, hotkey_i) in staking_hotkeys.iter().enumerate() {
+                for (netuid_i, share) in Self::alpha_iter_prefix((hotkey_i, &coldkey_i)) {
+                    let Some(&netuid_idx) = netuid_rank.get(&netuid_i) else {
+                        continue;
+                    };
+                    if !Self::is_hotkey_stake_reportable(netuid_i, hotkey_i) {
                         continue;
                     }
-                    let alpha = Self::get_stake_for_hotkey_and_coldkey_on_subnet(
-                        hotkey_i, coldkey_i, *netuid_i,
+                    if Self::alpha_share_is_retired(hotkey_i, &coldkey_i, netuid_i) {
+                        continue;
+                    }
+                    let alpha = AlphaBalance::from(
+                        Self::get_alpha_share_pool(hotkey_i.clone(), netuid_i)
+                            .get_value_from_shares(share),
                     );
                     if alpha.is_zero() {
                         continue;
                     }
-                    let emission = AlphaDividendsPerSubnet::<T>::get(*netuid_i, &hotkey_i);
+                    let emission = AlphaDividendsPerSubnet::<T>::get(netuid_i, hotkey_i);
                     // Tao dividends were removed
                     let tao_emission = TaoBalance::ZERO;
                     let is_registered: bool =
-                        Self::is_hotkey_registered_on_network(*netuid_i, hotkey_i);
-                    stake_info_for_coldkey.push(StakeInfo {
-                        hotkey: hotkey_i.clone(),
-                        coldkey: coldkey_i.clone(),
-                        netuid: (*netuid_i).into(),
-                        stake: alpha.into(),
-                        locked: 0.into(),
-                        emission: emission.into(),
-                        tao_emission: tao_emission.into(),
-                        drain: 0.into(),
-                        is_registered,
-                    });
+                        Self::is_hotkey_registered_on_network(netuid_i, hotkey_i);
+                    entries.push((
+                        (netuid_idx, hotkey_idx),
+                        StakeInfo {
+                            hotkey: hotkey_i.clone(),
+                            coldkey: coldkey_i.clone(),
+                            netuid: netuid_i.into(),
+                            stake: alpha.into(),
+                            locked: 0.into(),
+                            emission: emission.into(),
+                            tao_emission: tao_emission.into(),
+                            drain: 0.into(),
+                            is_registered,
+                        },
+                    ));
                 }
             }
-            stake_info.push((coldkey_i.clone(), stake_info_for_coldkey));
+            entries.sort_unstable_by_key(|(order, _)| *order);
+            let stake_info_for_coldkey = entries.into_iter().map(|(_, info)| info).collect();
+            stake_info.push((coldkey_i, stake_info_for_coldkey));
         }
         stake_info
     }
@@ -105,17 +122,11 @@ impl<T: Config> Pallet<T> {
     pub fn get_stake_info_for_coldkey(
         coldkey_account: T::AccountId,
     ) -> Vec<StakeInfo<T::AccountId>> {
-        let stake_info = Self::_get_stake_info_for_coldkeys(vec![coldkey_account]);
-
-        if stake_info.is_empty() {
-            Vec::new() // Invalid coldkey
-        } else {
-            let Some(first) = stake_info.first() else {
-                return Vec::new();
-            };
-
-            first.1.clone()
-        }
+        Self::_get_stake_info_for_coldkeys(vec![coldkey_account])
+            .into_iter()
+            .next()
+            .map(|(_, info)| info)
+            .unwrap_or_default()
     }
 
     pub fn get_stake_info_for_hotkey_coldkey_netuid(

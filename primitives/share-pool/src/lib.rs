@@ -534,10 +534,9 @@ where
     }
 
     pub fn try_get_value(&self, key: &K) -> Result<u64, ()> {
-        match self.state_ops.try_get_share(key) {
-            Ok(_) => Ok(self.get_value(key)),
-            Err(i) => Err(i),
-        }
+        self.state_ops
+            .try_get_share(key)
+            .map(|share| self.get_value_from_shares(share))
     }
 
     /// Update the total shared value.
