@@ -3401,9 +3401,9 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		Weight::from_parts(200_000_000, 6196)
 			.saturating_add(Weight::from_parts(150_000_000, 0).saturating_mul(c.into()))
 			.saturating_add(T::DbWeight::get().reads(12_u64))
-			.saturating_add(T::DbWeight::get().reads((19_u64).saturating_mul(c.into())))
+			.saturating_add(T::DbWeight::get().reads((20_u64).saturating_mul(c.into())))
 			.saturating_add(T::DbWeight::get().writes(6_u64))
-			.saturating_add(T::DbWeight::get().writes((9_u64).saturating_mul(c.into())))
+			.saturating_add(T::DbWeight::get().writes((11_u64).saturating_mul(c.into())))
 			.saturating_add(Weight::from_parts(0, 5000).saturating_mul(c.into()))
 	}
 	/// Storage: `SubtensorModule::BasketTradingEnabled` (r:1 w:0)
@@ -7967,9 +7967,9 @@ impl WeightInfo for () {
 		Weight::from_parts(200_000_000, 6196)
 			.saturating_add(Weight::from_parts(150_000_000, 0).saturating_mul(c.into()))
 			.saturating_add(RocksDbWeight::get().reads(12_u64))
-			.saturating_add(RocksDbWeight::get().reads((19_u64).saturating_mul(c.into())))
+			.saturating_add(RocksDbWeight::get().reads((20_u64).saturating_mul(c.into())))
 			.saturating_add(RocksDbWeight::get().writes(6_u64))
-			.saturating_add(RocksDbWeight::get().writes((9_u64).saturating_mul(c.into())))
+			.saturating_add(RocksDbWeight::get().writes((11_u64).saturating_mul(c.into())))
 			.saturating_add(Weight::from_parts(0, 5000).saturating_mul(c.into()))
 	}
 	/// Storage: `SubtensorModule::BasketTradingEnabled` (r:1 w:0)

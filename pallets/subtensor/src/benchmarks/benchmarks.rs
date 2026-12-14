@@ -2555,11 +2555,6 @@ mod pallet_benchmarks {
             Subtensor::<T>::increase_basket_sell_basis(&hotkey, netuid, holding_alpha.to_u64());
             BasketShares::<T>::insert(&hotkey, 1_u64);
             BasketRate::<T>::insert(&hotkey, I96F32::from_num(1));
-            SubnetAlphaOut::<T>::mutate(netuid, |alpha| {
-                *alpha = alpha.saturating_add(1_000u64.into())
-            });
-            Subtensor::<T>::enqueue_basket_deposit(&hotkey, netuid, 1_000u64.into());
-            assert_ok!(Subtensor::<T>::snapshot_deferred_dividends(&hotkey));
         }
         // Accrue unlock after live holdings exist so claim sells can clear.
         Subtensor::<T>::accrue_subnet_cumulative_tao_emission(netuid, reserve_tao);
@@ -2683,6 +2678,7 @@ mod pallet_benchmarks {
             // Accrue emission after live alpha exists so settlement writes allowance and R_last.
             Subtensor::<T>::accrue_subnet_cumulative_tao_emission(netuid, reserve_tao);
         }
+        assert_ok!(Subtensor::<T>::snapshot_deferred_dividends(&hotkey));
 
         #[block]
         {

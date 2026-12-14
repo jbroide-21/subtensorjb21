@@ -41,7 +41,8 @@ pub fn root_claim_fee_weight(units: u32) -> Weight {
     let rows = u64::from(units);
     // Monetary allowance uses the pre-487 model. The execution declaration
     // independently includes the new stability checks and the full pending work.
-    <<Runtime as pallet_subtensor::Config>::WeightInfo as pallet_subtensor::weights::WeightInfo>::claim_root(units.saturating_mul(2))
+    <<Runtime as pallet_subtensor::Config>::WeightInfo as pallet_subtensor::weights::WeightInfo>::claim_root(units)
+        .saturating_add(<<Runtime as pallet_subtensor::Config>::WeightInfo as pallet_subtensor::weights::WeightInfo>::basket_flush_credit(units))
         .saturating_add(<<Runtime as pallet_subtensor::Config>::WeightInfo as pallet_subtensor::weights::WeightInfo>::claim_root_scan(units))
         .saturating_add(pallet_subtensor::Pallet::<Runtime>::basket_nav_sweep_weight(rows.saturating_mul(6)))
 }
@@ -61,11 +62,11 @@ pub const BASKET_FEE_ALLOWANCE: u32 = STAKING_HOTKEYS_FEE_ALLOWANCE;
 /// quotes, `Q` rows; see `basket_flush_work_bound`), the same shape the claim allowance
 /// prices.
 fn basket_fee_flush_weight(rows: u32) -> Weight {
-    let rows = u64::from(rows);
+    let rows_u64 = u64::from(rows);
     // Keep the pre-487 monetary allowance; execution still declares the full
     // settlement model, including the new stability-check reads.
-    pallet_subtensor::Pallet::<Runtime>::basket_nav_sweep_weight(rows.saturating_mul(6))
-        .saturating_add(<<Runtime as pallet_subtensor::Config>::WeightInfo as pallet_subtensor::weights::WeightInfo>::claim_root(rows as u32))
+    pallet_subtensor::Pallet::<Runtime>::basket_nav_sweep_weight(rows_u64.saturating_mul(6))
+        .saturating_add(<<Runtime as pallet_subtensor::Config>::WeightInfo as pallet_subtensor::weights::WeightInfo>::basket_flush_credit(rows))
 }
 
 /// Weight a `swap_basket` is charged for: one trade over [`BASKET_FEE_ALLOWANCE`] rows
