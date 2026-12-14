@@ -1,6 +1,7 @@
 use super::*;
 use substrate_fixed::types::U96F32;
 use subtensor_runtime_common::NetUid;
+use subtensor_swap_interface::SwapHandler;
 
 impl<T: Config + pallet_drand::Config> Pallet<T> {
     /// Executes the necessary operations for each block.
@@ -53,17 +54,19 @@ impl<T: Config + pallet_drand::Config> Pallet<T> {
         }
     }
     pub fn update_moving_prices() {
-        let netuids = Self::get_all_subnet_netuids();
+        let fast_alpha = Self::fast_moving_price_weight();
         // Price anchors protect basket valuation and trading even when a subnet is not
         // currently eligible for emission (for example, registration was disabled). Keep
         // every live dynamic subnet's EMA moving so governance cannot freeze its anchor.
-        for netuid in netuids.iter().copied() {
-            if !netuid.is_root() && SubnetMechanism::<T>::get(netuid) == 1 {
-                Self::update_moving_price(netuid);
+        for netuid in Self::get_all_subnet_netuids() {
+            if netuid.is_root() {
+                continue;
             }
-        }
-        for netuid in netuids.into_iter().filter(|netuid| !netuid.is_root()) {
-            Self::update_gamma_price(netuid);
+            let spot = T::SwapInterface::current_alpha_price(netuid.into());
+            if SubnetMechanism::<T>::get(netuid) == 1 {
+                Self::update_moving_price_with_spot(netuid, spot, fast_alpha);
+            }
+            Self::update_gamma_price_with_spot(netuid, spot, fast_alpha);
         }
     }
 

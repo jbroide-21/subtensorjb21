@@ -107,6 +107,7 @@ impl<T: Config> Pallet<T> {
         credit: CreditOf<T>,
     ) {
         let mut remaining_credit = credit;
+        let mut total_added_stake = TaoBalance::ZERO;
         for netuid_i in subnets_to_emit_to.iter() {
             let maybe_subnet_account_id = Self::get_subnet_account_id(*netuid_i);
             if let Some(subnet_account_id) = maybe_subnet_account_id {
@@ -117,13 +118,7 @@ impl<T: Config> Pallet<T> {
                 let tao_to_swap_with: TaoBalance =
                     tou64!(excess_tao.get(netuid_i).unwrap_or(&asfloat!(0))).into();
 
-                // Clear per-block pool-side emission counters up front so a subnet
-                // disabled this block does not display stale values from an earlier block.
-                SubnetExcessTao::<T>::insert(*netuid_i, TaoBalance::ZERO);
-                SubnetTaoInEmission::<T>::insert(*netuid_i, TaoBalance::ZERO);
-                // Accrue the amounts actually recorded below into the cumulative counter
-                // used by the root-basket sell allowance.
-                let mut block_inflation_tao = TaoBalance::ZERO;
+                let mut actual_excess = TaoBalance::ZERO;
 
                 if tao_to_swap_with > TaoBalance::ZERO {
                     // Turn excess_tao portion of credit into TaoBalance on subnet account
@@ -146,12 +141,7 @@ impl<T: Config> Pallet<T> {
                                     });
 
                                     // Record actual excess TAO that entered pool.
-                                    let actual_excess: TaoBalance =
-                                        buy_swap_result_ok.amount_paid_in;
-                                    SubnetExcessTao::<T>::insert(*netuid_i, actual_excess);
-                                    block_inflation_tao =
-                                        block_inflation_tao.saturating_add(actual_excess);
-                                    Self::record_protocol_inflow(*netuid_i, actual_excess);
+                                    actual_excess = buy_swap_result_ok.amount_paid_in;
                                 }
                                 Err(error) => {
                                     match Self::withdraw_tao_as_credit(
@@ -224,17 +214,23 @@ impl<T: Config> Pallet<T> {
                 // Add only the price-active TAO to the pool reserve. This may
                 // include TAO materialized in an earlier block and held in the
                 // reservoir.
+                SubnetExcessTao::<T>::insert(*netuid_i, actual_excess);
+                SubnetTaoInEmission::<T>::insert(*netuid_i, price_active_tao);
                 if !price_active_tao.is_zero() {
-                    SubnetTaoInEmission::<T>::insert(*netuid_i, price_active_tao);
-                    block_inflation_tao = block_inflation_tao.saturating_add(price_active_tao);
                     Self::increase_provided_tao_reserve(*netuid_i, price_active_tao);
-                    TotalStake::<T>::mutate(|total| {
-                        *total = total.saturating_add(price_active_tao);
-                    });
-                    Self::record_protocol_inflow(*netuid_i, price_active_tao);
+                    total_added_stake = total_added_stake.saturating_add(price_active_tao);
+                }
+                let block_inflation_tao = actual_excess.saturating_add(price_active_tao);
+                if !block_inflation_tao.is_zero() {
+                    Self::record_protocol_inflow(*netuid_i, block_inflation_tao);
                 }
                 Self::accrue_subnet_cumulative_tao_emission(*netuid_i, block_inflation_tao);
             }
+        }
+        if !total_added_stake.is_zero() {
+            TotalStake::<T>::mutate(|total| {
+                *total = total.saturating_add(total_added_stake);
+            });
         }
 
         // Remaining imbalance should be zero at this point. If not, log error and burn.

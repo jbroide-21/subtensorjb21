@@ -75,19 +75,22 @@ impl<T: Config> Pallet<T> {
     }
 
     pub fn update_moving_price(netuid: NetUid) {
+        let spot = T::SwapInterface::current_alpha_price(netuid.into());
+        Self::update_moving_price_with_spot(netuid, spot, Self::fast_moving_price_weight());
+    }
+
+    pub(crate) fn update_moving_price_with_spot(netuid: NetUid, spot: U64F64, fast_alpha: U64F64) {
         let Some(alpha) = Self::moving_price_step(netuid) else {
             // Basket price protection needs a live fast anchor even before start_call.
             // The slow emission/pruning EMA must not accumulate a pre-start history.
-            Self::update_fast_moving_price(netuid);
+            Self::update_fast_moving_price_with_spot(netuid, spot, fast_alpha);
             return;
         };
         // Because alpha = b / (b + h), where b and h > 0, alpha < 1, so 1 - alpha > 0.
         // We can use unsigned type here: U96F32
         let one_minus_alpha: U64F64 = U64F64::saturating_from_num(1.0).saturating_sub(alpha);
-        let current_price: U64F64 = alpha.saturating_mul(U64F64::saturating_from_num(
-            T::SwapInterface::current_alpha_price(netuid.into())
-                .min(U64F64::saturating_from_num(1.0)),
-        ));
+        let current_price: U64F64 =
+            alpha.saturating_mul(spot.min(U64F64::saturating_from_num(1.0)));
         let current_moving: U64F64 = one_minus_alpha.saturating_mul(U64F64::saturating_from_num(
             Self::get_moving_alpha_price(netuid),
         ));
@@ -96,7 +99,7 @@ impl<T: Config> Pallet<T> {
             I96F32::saturating_from_num(current_price.saturating_add(current_moving));
         SubnetMovingPrice::<T>::insert(netuid, new_moving);
 
-        Self::update_fast_moving_price(netuid);
+        Self::update_fast_moving_price_with_spot(netuid, spot, fast_alpha);
     }
 
     /// Advance the fast spot-price EMA ([`SubnetFastMovingPrice`]) one block:
@@ -107,10 +110,14 @@ impl<T: Config> Pallet<T> {
     /// at, above parity included (the slow EMA's 1.0 clamp is an emission concern).
     pub fn update_fast_moving_price(netuid: NetUid) {
         let spot: U64F64 = T::SwapInterface::current_alpha_price(netuid.into());
-        let next = match SubnetFastMovingPrice::<T>::get(netuid) {
+        Self::update_fast_moving_price_with_spot(netuid, spot, Self::fast_moving_price_weight());
+    }
+
+    fn update_fast_moving_price_with_spot(netuid: NetUid, spot: U64F64, alpha: U64F64) {
+        let current = SubnetFastMovingPrice::<T>::get(netuid);
+        let next = match current {
             None => spot,
             Some(fast) => {
-                let alpha = Self::fast_moving_price_weight();
                 if spot >= fast {
                     fast.saturating_add(spot.saturating_sub(fast).saturating_mul(alpha))
                 } else {
@@ -118,11 +125,13 @@ impl<T: Config> Pallet<T> {
                 }
             }
         };
-        SubnetFastMovingPrice::<T>::insert(netuid, next);
+        if current != Some(next) {
+            SubnetFastMovingPrice::<T>::insert(netuid, next);
+        }
     }
 
     /// ln 2 / H: the per-block weight that halves the distance to spot every H blocks.
-    fn fast_moving_price_weight() -> U64F64 {
+    pub(crate) fn fast_moving_price_weight() -> U64F64 {
         U64F64::saturating_from_num(core::f64::consts::LN_2).safe_div(U64F64::saturating_from_num(
             crate::BASKET_FAST_EMA_HALF_LIFE_BLOCKS.max(1),
         ))
@@ -133,15 +142,20 @@ impl<T: Config> Pallet<T> {
     /// at spot.
     pub fn update_gamma_price(netuid: NetUid) {
         let spot: U64F64 = T::SwapInterface::current_alpha_price(netuid.into());
-        let alpha = Self::fast_moving_price_weight();
-        SubnetGammaPrice::<T>::mutate(netuid, |price| {
-            let rise = spot.saturating_sub(*price).min(*price);
-            *price = if *price == U64F64::from_num(0) {
-                spot
-            } else {
-                price.saturating_add(rise.saturating_mul(alpha)).min(spot)
-            };
-        });
+        Self::update_gamma_price_with_spot(netuid, spot, Self::fast_moving_price_weight());
+    }
+
+    pub(crate) fn update_gamma_price_with_spot(netuid: NetUid, spot: U64F64, alpha: U64F64) {
+        let current = SubnetGammaPrice::<T>::get(netuid);
+        let next = if current == U64F64::from_num(0) {
+            spot
+        } else {
+            let rise = spot.saturating_sub(current).min(current);
+            current.saturating_add(rise.saturating_mul(alpha)).min(spot)
+        };
+        if next != current {
+            SubnetGammaPrice::<T>::insert(netuid, next);
+        }
     }
 
     /// Gets the Median Subnet Alpha Price

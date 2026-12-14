@@ -1,4 +1,5 @@
 use super::*;
+use alloc::collections::BTreeMap;
 use frame_support::dispatch::DispatchResultWithPostInfo;
 use frame_support::storage::{TransactionOutcome, with_transaction};
 use frame_support::weights::Weight;
@@ -830,39 +831,54 @@ impl<T: Config> Pallet<T> {
     ///
     pub fn update_registration_prices_for_networks() {
         let current_block: u64 = Self::get_current_block_as_u64();
+        let mut decay_factors: BTreeMap<u16, u64> = BTreeMap::new();
+
+        // Reset per-block registrations counter for the new block.
+        let _ = RegistrationsThisBlock::<T>::clear(u32::MAX, None);
 
         for (netuid, _) in NetworksAdded::<T>::iter() {
             // --- 1) Apply continuous per-block decay.
             let burn_u64: u64 = Self::get_burn(netuid).into();
             let min_burn_u64: u64 = Self::get_min_burn(netuid).into();
             let max_burn_u64: u64 = Self::get_max_burn(netuid).into();
-            let half_life: u16 = BurnHalfLife::<T>::get(netuid);
-
-            let factor =
-                (half_life > 0 && current_block > 1).then(|| Self::decay_factor_q32(half_life));
-            let new_burn_u64 =
-                Self::decayed_registration_price(burn_u64, min_burn_u64, max_burn_u64, factor);
 
             // PoW and burn consume the same UID capacity and share demand
             // parameters. Root remains burn-only. Keep prices responsive even
             // while PoW admission is disabled, so enabling it cannot reset demand.
-            if !netuid.is_root() {
+            let pow_state = (!netuid.is_root()).then(|| {
                 let difficulty = Difficulty::<T>::get(netuid);
                 let (min, max) = Self::pow_difficulty_bounds(netuid);
+                (difficulty, min, max)
+            });
+
+            // Skip reading BurnHalfLife and computing decay when every price is already at
+            // or below its floor: any factor <= 1.0 still clamps to the floor.
+            let needs_decay = current_block > 1
+                && (burn_u64 > min_burn_u64
+                    || pow_state.is_some_and(|(difficulty, min, _)| difficulty > min));
+            let factor = needs_decay
+                .then(|| BurnHalfLife::<T>::get(netuid))
+                .and_then(|half_life| {
+                    (half_life > 0).then(|| {
+                        *decay_factors
+                            .entry(half_life)
+                            .or_insert_with(|| Self::decay_factor_q32(half_life))
+                    })
+                });
+
+            let new_burn_u64 =
+                Self::decayed_registration_price(burn_u64, min_burn_u64, max_burn_u64, factor);
+            if let Some((difficulty, min, max)) = pow_state {
                 let new_difficulty = Self::decayed_registration_price(difficulty, min, max, factor);
                 if new_difficulty != difficulty {
                     Self::set_difficulty(netuid, new_difficulty);
                 }
             }
-
             if new_burn_u64 != burn_u64 {
                 Self::set_burn(netuid, TaoBalance::from(new_burn_u64));
             }
 
-            // --- 2) Reset per-block registrations counter for the new block.
-            Self::set_registrations_this_block(netuid, 0);
-
-            // --- 3) Root keeps interval-based admission, so reset that counter once per
+            // --- 2) Root keeps interval-based admission, so reset that counter once per
             // root tempo. Root never runs an epoch, so its `LastEpochBlock` anchor does not
             // advance and `should_run_epoch` cannot be used here: it would reset the counter
             // every block and leave the interval cap inert. A zero tempo resets every block.
