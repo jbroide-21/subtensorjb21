@@ -837,7 +837,6 @@ impl<T: Config> Pallet<T> {
             let mut claimant_swapped_tao: u64 = 0;
             let mut retained_swapped_tao: u64 = 0;
             let mut written_off: u32 = 0;
-            let mut root_subnet_account: Option<T::AccountId> = None;
 
             for ValuedHolding {
                 netuid,
@@ -906,11 +905,7 @@ impl<T: Config> Pallet<T> {
                 }
 
                 // Sell the slice to TAO.
-                let tao = match Self::sell_basket_alpha_for_root_tao_cached(
-                    *netuid,
-                    take.into(),
-                    &mut root_subnet_account,
-                ) {
+                let tao = match Self::sell_basket_alpha_for_root_tao(*netuid, take.into()) {
                     Ok(tao) => tao,
                     Err(err)
                         if T::SwapInterface::classify_failure(&err)
@@ -1021,10 +1016,11 @@ impl<T: Config> Pallet<T> {
                 // future revival stamps fresh instead of inheriting a stale splice.
                 Self::retire_beta_display_state(hotkey);
             }
-            BasketClaimed::<T>::mutate(hotkey, coldkey, |claimed| {
+            let new_claimed = BasketClaimed::<T>::mutate(hotkey, coldkey, |claimed| {
                 *claimed = claimed.saturating_add(i128::from(shares_to_burn));
+                *claimed
             });
-            if BasketClaimed::<T>::get(hotkey, coldkey) >= 0 {
+            if new_claimed >= 0 {
                 HotkeySwapBasketCredits::<T>::remove(coldkey, hotkey);
             }
             BasketRedeemedTao::<T>::mutate(hotkey, |total| {
@@ -1103,8 +1099,13 @@ impl<T: Config> Pallet<T> {
     ) -> Vec<ValuedHolding> {
         let mut valued_holdings: Vec<ValuedHolding> = Vec::with_capacity(valued.len());
         let mut anchored_nav: u64 = 0;
+        let check_dust = owed_shares < shares_total;
         for (netuid, alpha, value, terminal_garbage) in valued {
-            let anchored = Self::anchored_basket_holding_value(netuid, alpha.to_u64(), value);
+            let anchored = if check_dust {
+                Self::anchored_basket_holding_value(netuid, alpha.to_u64(), value)
+            } else {
+                0
+            };
             anchored_nav = anchored_nav.saturating_add(anchored);
             valued_holdings.push(ValuedHolding {
                 netuid,
@@ -1115,7 +1116,7 @@ impl<T: Config> Pallet<T> {
                 dust: false,
             });
         }
-        if owed_shares < shares_total {
+        if check_dust {
             let row_dust = Self::basket_claim_row_dust_floor(anchored_nav);
             let slice_dust: u64 = BasketClaimSliceDustTao::<T>::get();
             let forfeit_cap: u64 = BasketClaimForfeitCapTao::<T>::get();
@@ -2364,27 +2365,13 @@ impl<T: Config> Pallet<T> {
         netuid: NetUid,
         alpha: AlphaBalance,
     ) -> Result<TaoBalance, DispatchError> {
-        let mut cached_root_account = None;
-        Self::sell_basket_alpha_for_root_tao_cached(netuid, alpha, &mut cached_root_account)
-    }
-
-    fn sell_basket_alpha_for_root_tao_cached(
-        netuid: NetUid,
-        alpha: AlphaBalance,
-        cached_root_account: &mut Option<T::AccountId>,
-    ) -> Result<TaoBalance, DispatchError> {
         let tao = Self::swap_basket_alpha_for_tao_chunks(netuid, alpha)
             .inspect_err(|err| log::warn!("Unable to swap basket alpha for TAO: {err:?}"))?;
 
-        let root_subnet_account_id = match cached_root_account {
-            Some(account) => account,
-            None => cached_root_account.insert(
-                Self::get_subnet_account_id(NetUid::ROOT)
-                    .ok_or(Error::<T>::RootNetworkDoesNotExist)?,
-            ),
-        };
+        let root_subnet_account_id =
+            Self::get_subnet_account_id(NetUid::ROOT).ok_or(Error::<T>::RootNetworkDoesNotExist)?;
 
-        Self::transfer_tao_from_subnet(netuid, root_subnet_account_id, tao.into())
+        Self::transfer_tao_from_subnet(netuid, &root_subnet_account_id, tao.into())
             .inspect_err(|err| log::error!("Error transferring basket TAO from subnet: {err:?}"))?;
 
         Self::record_protocol_outflow(netuid, tao);
@@ -2412,13 +2399,10 @@ impl<T: Config> Pallet<T> {
             .map(|out| out.amount_paid_out);
         }
 
-        // Single-chunk fast path (ordinary swaps): `swap_alpha_for_tao` mutates no storage
-        // before `SwapInterface::swap` succeeds, so no nested transaction overlay is needed.
-        let first_max = T::SwapInterface::max_swap_input::<GetTaoForAlpha<T>>(netuid).to_u64();
-        if first_max == 0 || alpha.to_u64() <= first_max {
+        let swap_chunk = |chunk: AlphaBalance| -> Result<(u64, u64), DispatchError> {
             let out = Self::swap_alpha_for_tao(
                 netuid,
-                alpha,
+                chunk,
                 T::SwapInterface::min_price::<TaoBalance>(),
                 true,
             )?;
@@ -2427,7 +2411,14 @@ impl<T: Config> Pallet<T> {
                 .to_u64()
                 .saturating_add(out.fee_paid.to_u64());
             ensure!(consumed > 0, Error::<T>::AmountTooLow);
-            return Ok(out.amount_paid_out);
+            Ok((consumed, out.amount_paid_out.to_u64()))
+        };
+
+        // Single-chunk fast path (ordinary swaps): `swap_alpha_for_tao` mutates no storage
+        // before `SwapInterface::swap` succeeds, so no nested transaction overlay is needed.
+        let first_max = T::SwapInterface::max_swap_input::<GetTaoForAlpha<T>>(netuid).to_u64();
+        if first_max == 0 || alpha.to_u64() <= first_max {
+            return swap_chunk(alpha).map(|(_, tao)| tao.into());
         }
 
         with_transaction(|| {
@@ -2441,19 +2432,9 @@ impl<T: Config> Pallet<T> {
                     } else {
                         remaining.min(maximum)
                     };
-                    let out = Self::swap_alpha_for_tao(
-                        netuid,
-                        chunk.into(),
-                        T::SwapInterface::min_price::<TaoBalance>(),
-                        true,
-                    )?;
-                    let consumed = out
-                        .amount_paid_in
-                        .to_u64()
-                        .saturating_add(out.fee_paid.to_u64());
-                    ensure!(consumed > 0, Error::<T>::AmountTooLow);
+                    let (consumed, tao) = swap_chunk(chunk.into())?;
                     remaining = remaining.saturating_sub(consumed);
-                    total_tao = total_tao.saturating_add(out.amount_paid_out.to_u64());
+                    total_tao = total_tao.saturating_add(tao);
                     if remaining > 0 {
                         maximum =
                             T::SwapInterface::max_swap_input::<GetTaoForAlpha<T>>(netuid).to_u64();
