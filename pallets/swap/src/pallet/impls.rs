@@ -1,4 +1,3 @@
-use frame_support::storage::{TransactionOutcome, transactional};
 use frame_support::{
     ensure,
     pallet_prelude::{DispatchError, Zero},
@@ -101,11 +100,7 @@ impl<T: Config> Pallet<T> {
         tao_delta: TaoBalance,
         alpha_delta: AlphaBalance,
     ) -> (TaoBalance, AlphaBalance) {
-        // Get reserves
-        let alpha_reserve = T::AlphaReserve::reserve(netuid.into());
-        let tao_reserve = T::TaoReserve::reserve(netuid.into());
         let current_balancer = SwapBalancer::<T>::try_get(netuid).ok();
-        let balancer = current_balancer.clone().unwrap_or_default();
         let current_tao_reservoir = BalancerTaoReservoir::<T>::try_get(netuid).ok();
         let current_alpha_reservoir = BalancerAlphaReservoir::<T>::try_get(netuid).ok();
         let pending_tao = current_tao_reservoir
@@ -114,6 +109,19 @@ impl<T: Config> Pallet<T> {
         let pending_alpha = current_alpha_reservoir
             .unwrap_or(AlphaBalance::ZERO)
             .saturating_add(alpha_delta);
+        if pending_tao.is_zero()
+            && pending_alpha.is_zero()
+            && current_balancer.is_some()
+            && current_tao_reservoir.is_none()
+            && current_alpha_reservoir.is_none()
+        {
+            return (TaoBalance::ZERO, AlphaBalance::ZERO);
+        }
+
+        // Get reserves
+        let alpha_reserve = T::AlphaReserve::reserve(netuid.into());
+        let tao_reserve = T::TaoReserve::reserve(netuid.into());
+        let balancer = current_balancer.clone().unwrap_or_default();
 
         if let Some(new_balancer) = Self::try_update_balancer(
             &balancer,
@@ -251,92 +259,66 @@ impl<T: Config> Pallet<T> {
         Order: OrderT,
         BasicSwapStep<T, Order::PaidIn, Order::PaidOut>: SwapStep<T, Order::PaidIn, Order::PaidOut>,
     {
-        // Simulations on an initialized pool are pure reads: `maybe_initialize_palswap`
-        // early-returns, and the swap step only computes. Skip the transactional overlay,
-        // whose open/rollback cost dominates when valuation paths (basket NAV sweeps,
-        // RPC quotes) issue thousands of sim swaps per block. An uninitialized pool falls
-        // through to the transactional dry-run so its one-time init write still rolls back.
-        if simulate && PalSwapInitialized::<T>::get(netuid) {
-            return Self::ensure_swap_input_within_reserve_limit::<Order>(
-                netuid,
-                order.amount(),
-                drop_fees,
-            )
-            .and_then(|_| Self::swap_inner::<Order>(netuid, order, limit_price, drop_fees))
-            .map_err(Into::into);
-        }
+        let initialized = PalSwapInitialized::<T>::get(netuid);
+        let mechanism = T::SubnetInfo::mechanism(netuid);
+        let alpha_reserve = T::AlphaReserve::reserve(netuid);
+        let tao_reserve = T::TaoReserve::reserve(netuid);
+        let balancer = if initialized {
+            SwapBalancer::<T>::get(netuid)
+        } else {
+            Balancer::default()
+        };
+        let fee_rate = if drop_fees || mechanism != 1 {
+            0
+        } else {
+            FeeRate::<T>::get(netuid)
+        };
 
-        transactional::with_transaction(|| {
-            let result = Self::ensure_swap_input_within_reserve_limit::<Order>(
-                netuid,
-                order.amount(),
-                drop_fees,
-            )
-            .and_then(|_| Self::swap_inner::<Order>(netuid, order, limit_price, drop_fees))
-            .map_err(Into::into);
-
-            if simulate || result.is_err() {
-                TransactionOutcome::Rollback(result)
-            } else {
-                TransactionOutcome::Commit(result)
+        let current_price = match mechanism {
+            1 if !alpha_reserve.is_zero() => {
+                balancer.calculate_price(alpha_reserve.into(), tao_reserve.into())
             }
-        })
-    }
+            1 => U64F64::saturating_from_num(0),
+            _ => U64F64::saturating_from_num(1),
+        };
 
-    fn ensure_swap_input_within_reserve_limit<Order>(
-        netuid: NetUid,
-        amount: Order::PaidIn,
-        drop_fees: bool,
-    ) -> Result<(), Error<T>>
-    where
-        Order: OrderT,
-    {
-        let fee = Self::calculate_fee_amount(netuid, amount, drop_fees);
-        let net_amount = amount.saturating_sub(fee);
-        let input_reserve = Order::ReserveIn::reserve(netuid);
+        let step = BasicSwapStep::<T, Order::PaidIn, Order::PaidOut>::new(
+            alpha_reserve,
+            tao_reserve,
+            balancer,
+            fee_rate,
+            current_price,
+        );
+        let (input_reserve, reserve_out) = step.reserves();
+
+        let amount = order.amount();
+        let fee = Self::fee_amount_for_rate(amount, fee_rate);
+        let requested_delta_in = amount.saturating_sub(fee);
         let max_amount = input_reserve.saturating_mul(MAX_SWAP_INPUT_RESERVE_MULTIPLIER.into());
+        ensure!(
+            requested_delta_in <= max_amount,
+            Error::<T>::SwapInputTooLarge
+        );
 
-        ensure!(net_amount <= max_amount, Error::<T>::SwapInputTooLarge);
-        Ok(())
-    }
-
-    fn swap_inner<Order>(
-        netuid: NetUid,
-        order: Order,
-        limit_price: U64F64,
-        drop_fees: bool,
-    ) -> Result<SwapResult<Order::PaidIn, Order::PaidOut>, Error<T>>
-    where
-        Order: OrderT,
-        BasicSwapStep<T, Order::PaidIn, Order::PaidOut>: SwapStep<T, Order::PaidIn, Order::PaidOut>,
-    {
-        let reserve_out = Order::ReserveOut::reserve(netuid);
         ensure!(
             reserve_out.to_u64() >= T::MinimumReserve::get().get(),
             Error::<T>::ReservesTooLow
         );
 
-        Self::maybe_initialize_palswap(netuid, None)?;
-
-        // Because user specifies the limit price, check that it is in fact beoynd the current one
         ensure!(
-            order.is_beyond_price_limit(Self::current_price(netuid), limit_price),
+            order.is_beyond_price_limit(current_price, limit_price),
             Error::<T>::PriceLimitExceeded
         );
 
         log::trace!("======== Start Swap ========");
-        let amount_to_swap = order.amount();
-        log::trace!("Amount to swap:  {amount_to_swap}");
+        log::trace!("Amount to swap:  {amount}");
 
-        // Create and execute a swap step
-        let mut swap_step = BasicSwapStep::<T, Order::PaidIn, Order::PaidOut>::new(
-            netuid,
-            amount_to_swap,
-            limit_price,
-            drop_fees,
-        );
+        let swap_result = step.execute(requested_delta_in, fee, limit_price, reserve_out)?;
 
-        let swap_result = swap_step.execute(reserve_out)?;
+        if !simulate && !initialized {
+            SwapBalancer::<T>::insert(netuid, step.balancer());
+            PalSwapInitialized::<T>::insert(netuid, true);
+        }
 
         log::trace!("Delta out: {}", swap_result.delta_out);
         log::trace!("Fees: {}", swap_result.fee_paid);
@@ -350,25 +332,26 @@ impl<T: Config> Pallet<T> {
         })
     }
 
+    fn fee_amount_for_rate<C: Token>(amount: C, fee_rate: u16) -> C {
+        if fee_rate == 0 {
+            return C::ZERO;
+        }
+        let rate =
+            U64F64::saturating_from_num(fee_rate).safe_div(U64F64::saturating_from_num(u16::MAX));
+        U64F64::saturating_from_num(amount)
+            .saturating_mul(rate)
+            .saturating_to_num::<u64>()
+            .into()
+    }
+
     /// Calculate fee amount
     ///
     /// Fee is provided by state ops as u16-normalized value.
     pub(crate) fn calculate_fee_amount<C: Token>(netuid: NetUid, amount: C, drop_fees: bool) -> C {
-        if drop_fees {
+        if drop_fees || T::SubnetInfo::mechanism(netuid) != 1 {
             return C::ZERO;
         }
-
-        match T::SubnetInfo::mechanism(netuid) {
-            1 => {
-                let fee_rate = U64F64::saturating_from_num(FeeRate::<T>::get(netuid))
-                    .safe_div(U64F64::saturating_from_num(u16::MAX));
-                U64F64::saturating_from_num(amount)
-                    .saturating_mul(fee_rate)
-                    .saturating_to_num::<u64>()
-                    .into()
-            }
-            _ => C::ZERO,
-        }
+        Self::fee_amount_for_rate(amount, FeeRate::<T>::get(netuid))
     }
 
     /// Returns the protocol account ID
